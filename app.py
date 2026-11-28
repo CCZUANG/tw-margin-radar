@@ -11,7 +11,7 @@ import streamlit as st
 from bs4 import BeautifulSoup
 
 st.set_page_config(
-    page_title="台股個股融資維持率與分點斷頭雷達",
+    page_title="台股分點斷頭雷達 & 國安基金追蹤",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -980,8 +980,28 @@ def _fetch_twse_rwd_latest_margin_and_price() -> Optional[dict]:
             p_url = f"https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX?date={ymd}&type=ALLBUT0999&response=json"
             p_json = requests.get(p_url, headers=HEADERS, timeout=12).json()
             price_map: Dict[str, dict] = {}
+            taiex_official: Optional[dict] = None
             for tb in p_json.get("tables", []):
-                if len(tb.get("data", [])) > 100 and any("證券代號" in f for f in tb.get("fields", [])):
+                fields = tb.get("fields", [])
+                data_r = tb.get("data", [])
+                # Extract official TAIEX closing index & exact 1-day change %
+                if taiex_official is None and any("指數" in f for f in fields):
+                    for idx_row in data_r:
+                        if idx_row and "發行量加權股價指數" in str(idx_row[0]):
+                            idx_close = _parse_float(idx_row[1]) if len(idx_row) > 1 else None
+                            idx_sign = str(idx_row[2]) if len(idx_row) > 2 else ""
+                            idx_pct = _parse_float(idx_row[4]) if len(idx_row) > 4 else None
+                            if idx_close and idx_close > 0:
+                                pct_val = abs(idx_pct or 0.0)
+                                if "-" in idx_sign:
+                                    pct_val = -pct_val
+                                taiex_official = {
+                                    "close": idx_close,
+                                    "chg_pct": round(pct_val, 2),
+                                    "date_str": d.strftime("%Y/%m/%d"),
+                                }
+                            break
+                if len(data_r) > 100 and any("證券代號" in f for f in fields):
                     for row in tb["data"]:
                         code = str(row[0]).strip()
                         close_p = _parse_float(row[8])
@@ -1020,7 +1040,7 @@ def _fetch_twse_rwd_latest_margin_and_price() -> Optional[dict]:
                     total_collateral_value_ntd += today_bal * 1000.0 * p_info["close"]
 
                 drop_ratio = (net_chg / prev_bal * 100.0) if prev_bal > 0 else 0.0
-                if p_info["chg_pct"] < 0 and (drop_ratio <= -3.0 or net_chg <= -300) and prev_bal >= 100:
+                if p_info["chg_pct"] <= -2.0 and (drop_ratio <= -5.0 or net_chg <= -500) and prev_bal >= 100:
                     rows.append(
                         {
                             "市場": "上市",
@@ -1045,6 +1065,7 @@ def _fetch_twse_rwd_latest_margin_and_price() -> Optional[dict]:
                 "net_chg": total_net_chg,
                 "calc_maint_pct": calc_maint_pct,
                 "loan_yi": round(total_margin_loan_k / 100000.0, 2) if total_margin_loan_k else None,
+                "taiex_official": taiex_official,
                 "rows": rows,
             }
         except Exception:
@@ -1122,7 +1143,7 @@ def _fetch_tpex_latest_margin_and_price() -> Optional[dict]:
             if not p_info:
                 continue
             drop_ratio = (net_chg / prev_bal * 100.0) if prev_bal > 0 else 0.0
-            if p_info["chg_pct"] < 0 and (drop_ratio <= -3.0 or net_chg <= -200) and prev_bal >= 100:
+            if p_info["chg_pct"] <= -2.0 and (drop_ratio <= -5.0 or net_chg <= -300) and prev_bal >= 100:
                 rows.append(
                     {
                         "市場": "上櫃",
@@ -1182,6 +1203,7 @@ def fetch_market_daily_liquidation_scan() -> Optional[dict]:
         "grand_net_chg": (twse["net_chg"] if twse else 0) + (tpex["net_chg"] if tpex else 0),
         "twse_calc_maint_pct": twse.get("calc_maint_pct") if twse else None,
         "twse_loan_yi": twse.get("loan_yi") if twse else None,
+        "taiex_official": twse.get("taiex_official") if twse else None,
         "washout_df": washout_df,
     }
 
@@ -1222,411 +1244,1009 @@ def scan_top_sell_brokers_for_stocks(stock_codes: Tuple[str, ...]) -> pd.DataFra
     rows = [{"券商分點": k, "合計賣超(張)": v["賣超張數"], "砍倉檔數": v["涉及檔數"]} for k, v in agg.items()]
     return pd.DataFrame(rows).sort_values(by="合計賣超(張)", ascending=False).head(15).reset_index(drop=True)
 
-# -----------------------------------------------------------------------------
-# Main Page Search Bar (Top)
-# -----------------------------------------------------------------------------
-# -----------------------------------------------------------------------------
-# Top Market-Wide Dashboard: TAIEX Liquidation Wave + Listed/OTC Daily Scan
-# -----------------------------------------------------------------------------
-taiex_val, taiex_chg, taiex_date = fetch_taiex_latest()
-mkt_scan = fetch_market_daily_liquidation_scan()
-mkt_maint_top = fetch_market_margin_maintenance()
 
-# If KGI/PSCNet is blocked by cloud IP, use exact official TWSE MI_MARGN computed maintenance ratio!
-if not mkt_maint_top and mkt_scan and mkt_scan.get("twse_calc_maint_pct"):
-    mkt_maint_top = {
-        "date": mkt_scan["twse_date"],
-        "ratio_pct": mkt_scan["twse_calc_maint_pct"],
-        "change_yi": f"餘額 {mkt_scan['twse_loan_yi']:,.0f}" if mkt_scan.get("twse_loan_yi") else "--",
-        "source": "證交所官方實算",
+# =============================================================================
+# National Stabilization Fund (國安基金) & 8 Public-Bank Brokers Tracker
+# =============================================================================
+PUBLIC_BANK_BROKERS: List[dict] = [
+    {"code": "1040", "name": "臺銀", "full_name": "臺銀證券（總公司）", "tier": "核心", "pure": True},
+    {"code": "1030", "name": "土銀", "full_name": "土地銀行（總公司）", "tier": "純官股", "pure": True},
+    {"code": "1020", "name": "合庫", "full_name": "合庫證券（總公司）", "tier": "純官股", "pure": True},
+    {"code": "1230", "name": "彰銀", "full_name": "彰化銀行（總公司）", "tier": "純官股", "pure": True},
+    {"code": "1110", "name": "台灣企銀", "full_name": "臺灣企銀（總公司）", "tier": "純官股", "pure": True},
+    {"code": "5380", "name": "第一金", "full_name": "第一金證券（總公司）", "tier": "綜合官股", "pure": False},
+    {"code": "7000", "name": "兆豐", "full_name": "兆豐證券（總公司）", "tier": "綜合官股", "pure": False},
+    {"code": "9300", "name": "華南永昌", "full_name": "華南永昌（總公司）", "tier": "綜合官股", "pure": False},
+]
+
+DJ_ZGB_HOSTS = (
+    "https://fubon-ebrokerdj.fbs.com.tw",
+    "https://5850web.moneydj.com",
+    "https://just2.entrust.com.tw",
+)
+
+
+def _split_stock_code_name(raw: str) -> Tuple[str, str]:
+    """Parse MoneyDJ stock cell text such as '2330台積電' or '0050 元大台灣50'."""
+    s = re.sub(r"\s+", "", str(raw or "")).strip()
+    m = re.match(r"^([0-9A-Za-z]{4,6})(.+)$", s)
+    if m:
+        return m.group(1), m.group(2)
+    return "", s
+
+
+def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[str]]:
+    """
+    Parse MoneyDJ / Fubon zgb0.djhtm broker buy/sell ranking page.
+    Returns (buy_rows, sell_rows, detected_date_str).
+    Each row: {股號, 名稱, 買進, 賣出, 差額}
+    """
+    soup = BeautifulSoup(html_text, "lxml")
+    page_text = soup.get_text(" ", strip=True)
+    date_str: Optional[str] = None
+    m_dt = re.search(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2})\s*[~～-]\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2})", page_text)
+    if m_dt:
+        date_str = f"{m_dt.group(1)} ~ {m_dt.group(2)}"
+    else:
+        m_single = re.search(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2})", page_text)
+        if m_single:
+            date_str = m_single.group(1)
+
+    buy_rows: List[dict] = []
+    sell_rows: List[dict] = []
+
+    def _try_parse_4cols(cells: List[str]) -> Optional[dict]:
+        if len(cells) < 4:
+            return None
+        name_cell = cells[0].strip()
+        if not name_cell or any(h in name_cell for h in ("券商名稱", "股票名稱", "買超", "賣超", "合計", "總計")):
+            return None
+        b_val = _parse_float(cells[1])
+        s_val = _parse_float(cells[2])
+        n_val = _parse_float(cells[3])
+        if b_val is None or s_val is None or n_val is None:
+            return None
+        code, name = _split_stock_code_name(name_cell)
+        if not name:
+            return None
+        return {
+            "股號": code,
+            "名稱": name,
+            "買進": b_val,
+            "賣出": s_val,
+            "差額": n_val,
+        }
+
+    # zgb0.djhtm renders two side-by-side 4-column tables (left: 買超, right: 賣超)
+    # or a combined 8-column table depending on the mirror host.
+    for tr in soup.find_all("tr"):
+        # Skip outer wrapper rows that contain nested tables
+        if tr.find("table") is not None:
+            continue
+        tds = [td.get_text(strip=True) for td in tr.find_all("td")]
+        if len(tds) == 8:
+            left = _try_parse_4cols(tds[:4])
+            right = _try_parse_4cols(tds[4:8])
+            if left and left["差額"] > 0:
+                buy_rows.append(left)
+            if right and right["差額"] < 0:
+                sell_rows.append(right)
+        elif len(tds) == 4:
+            rec = _try_parse_4cols(tds)
+            if rec:
+                if rec["差額"] > 0:
+                    buy_rows.append(rec)
+                elif rec["差額"] < 0:
+                    sell_rows.append(rec)
+
+    # Deduplicate by (股號, 名稱)
+    def _dedup(items: List[dict]) -> List[dict]:
+        seen = set()
+        out = []
+        for it in items:
+            key = (it["股號"], it["名稱"])
+            if key not in seen:
+                seen.add(key)
+                out.append(it)
+        return out
+
+    return _dedup(buy_rows), _dedup(sell_rows), date_str
+
+
+@st.cache_data(ttl=600)
+def fetch_broker_zgb_ranking(
+    broker_code: str,
+    mode: str = "E",
+    start_dt: Optional[date] = None,
+    end_dt: Optional[date] = None,
+) -> dict:
+    """
+    Fetch buy/sell ranking for a specific broker branch (e.g., 1040 臺銀總公司).
+    mode='E' -> 金額 (千元), mode='B' -> 張數 (張).
+    Tries multiple public MoneyDJ/Fubon mirrors automatically.
+    """
+    params = f"a={broker_code}&b={broker_code}&c={mode}"
+    if start_dt and end_dt:
+        e_str = f"{start_dt.year}-{start_dt.month}-{start_dt.day}"
+        f_str = f"{end_dt.year}-{end_dt.month}-{end_dt.day}"
+        params += f"&e={e_str}&f={f_str}"
+
+    last_err = "連線失敗"
+    for host in DJ_ZGB_HOSTS:
+        url = f"{host}/z/zg/zgb/zgb0.djhtm?{params}"
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=12)
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            resp.encoding = resp.apparent_encoding or "big5"
+            buy_rows, sell_rows, dt_str = _parse_zgb0_html(resp.text)
+            if buy_rows or sell_rows:
+                return {
+                    "ok": True,
+                    "host": host,
+                    "date_str": dt_str or (f"{start_dt} ~ {end_dt}" if start_dt and end_dt else "最新交易日"),
+                    "buy_df": pd.DataFrame(buy_rows),
+                    "sell_df": pd.DataFrame(sell_rows),
+                }
+            last_err = "頁面無有效排行資料"
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+
+    return {
+        "ok": False,
+        "error": f"無法取得分點 {broker_code} 資料（{last_err}）",
+        "buy_df": pd.DataFrame(),
+        "sell_df": pd.DataFrame(),
+        "date_str": "--",
     }
 
-st.subheader("🚨 台股大盤大宗斷頭潮評估 & 當日疑似斷頭掃描（上市＋上櫃）")
 
-if taiex_val and mkt_maint_top:
-    cur_r = mkt_maint_top["ratio_pct"]
-    # 140% = 恐慌斷頭開始, 130% = 全面大宗斷頭潮
-    drop_140 = (140.0 / cur_r - 1.0) * 100.0
-    pts_140 = taiex_val * (140.0 / cur_r)
-    drop_130 = (130.0 / cur_r - 1.0) * 100.0
-    pts_130 = taiex_val * (130.0 / cur_r)
-
-    b140 = "border-danger" if drop_140 >= 0 else ("border-warn" if drop_140 > -7 else "border-safe")
-    t140 = "text-danger" if drop_140 >= 0 else ("text-warn" if drop_140 > -7 else "text-safe")
-    h140 = f"已觸及（{cur_r:.1f}%）" if drop_140 >= 0 else f"再跌 {abs(drop_140):.1f}%"
-
-    b130 = "border-danger" if drop_130 >= 0 else ("border-warn" if drop_130 > -12 else "border-safe")
-    t130 = "text-danger" if drop_130 >= 0 else ("text-warn" if drop_130 > -12 else "text-safe")
-    h130 = f"已引爆（{cur_r:.1f}%）" if drop_130 >= 0 else f"再跌 {abs(drop_130):.1f}%"
-
-    st.markdown(
-        f"""
-        <div class="official-grid">
-          <div class="official-card">
-            <div class="o-label"><span>加權指數（{taiex_chg:+.2f}%）</span><span>{taiex_date}</span></div>
-            <div class="o-val text-sky">{taiex_val:,.0f} <span style="font-size:0.9rem;color:#94a3b8;">點</span></div>
-            <div class="o-sub">大盤維持率 <strong>{cur_r:.2f}%</strong>（{mkt_maint_top['source']} {mkt_maint_top['date']}）</div>
-          </div>
-          <div class="official-card {b140}">
-            <div class="o-label"><span>① 恐慌斷頭警戒（大盤 140%）</span><span>中小型股開始連環追繳</span></div>
-            <div class="o-val {t140}">{h140}</div>
-            <div class="o-sub">約落在加權 <strong>{pts_140:,.0f} 點</strong> 附近</div>
-          </div>
-          <div class="official-card {b130}">
-            <div class="o-label"><span>② 全面大宗斷頭潮（大盤 130%）</span><span>全市場多殺多極端區</span></div>
-            <div class="o-val {t130}">{h130}</div>
-            <div class="o-sub">約落在加權 <strong>{pts_130:,.0f} 點</strong> 附近</div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-elif taiex_val:
-    st.caption(f"加權指數最新：**{taiex_val:,.0f} 點**（{taiex_date}，{taiex_chg:+.2f}%）；大盤融資維持率來源暫時受限。")
-
-if mkt_scan:
-    sc_border = "border-danger" if mkt_scan["grand_pct"] >= 15 else ("border-warn" if mkt_scan["grand_pct"] >= 5 else "border-safe")
-    sc_tcls = "text-danger" if mkt_scan["grand_pct"] >= 15 else ("text-warn" if mkt_scan["grand_pct"] >= 5 else "text-safe")
-
-    st.markdown(
-        f"""
-        <div class="official-grid">
-          <div class="official-card {sc_border}">
-            <div class="o-label"><span>上市＋上櫃當日疑似斷頭</span><span>股價跌且融資急殺</span></div>
-            <div class="o-val {sc_tcls}">{mkt_scan['grand_hit']} <span style="font-size:0.95rem;color:#94a3b8;">/ {mkt_scan['grand_total']} 檔</span></div>
-            <div class="o-sub">佔全台融資股 <strong>{mkt_scan['grand_pct']:.2f}%</strong></div>
-          </div>
-          <div class="official-card">
-            <div class="o-label"><span>上市（TWSE）</span><span>資料日 {mkt_scan['twse_date']}</span></div>
-            <div class="o-val text-warn">{mkt_scan['twse_hit']} <span style="font-size:0.9rem;color:#94a3b8;">/ {mkt_scan['twse_total']} 檔</span></div>
-            <div class="o-sub">佔上市融資股 <strong>{mkt_scan['twse_pct']:.2f}%</strong></div>
-          </div>
-          <div class="official-card">
-            <div class="o-label"><span>上櫃（TPEx）</span><span>資料日 {mkt_scan['tpex_date']}</span></div>
-            <div class="o-val text-warn">{mkt_scan['tpex_hit']} <span style="font-size:0.9rem;color:#94a3b8;">/ {mkt_scan['tpex_total']} 檔</span></div>
-            <div class="o-sub">佔上櫃融資股 <strong>{mkt_scan['tpex_pct']:.2f}%</strong></div>
-          </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    washout_df = mkt_scan["washout_df"]
-    if not washout_df.empty:
-        with st.expander(f"📋 展開：當日疑似斷頭重災股排行（上市＋上櫃，共 {len(washout_df)} 檔）與分點掃描", expanded=False):
-            m_filter = st.radio("篩選市場", ["全部", "上市", "上櫃"], horizontal=True)
-            show_w = washout_df if m_filter == "全部" else washout_df[washout_df["市場"] == m_filter]
-            st.dataframe(show_w.head(20), use_container_width=True, hide_index=True)
-            top5_codes = tuple(show_w["股號"].head(5).tolist())
-            if top5_codes and st.button("🔍 一鍵掃描前 5 大重災股：哪家分點砍最多"):
-                with st.spinner("正在掃描前 5 大重災股賣超分點..."):
-                    top_sellers = scan_top_sell_brokers_for_stocks(top5_codes)
-                if not top_sellers.empty:
-                    st.caption(f"統計標的：{', '.join(top5_codes)}（依最新一日賣超張數加總排行）")
-                    st.dataframe(top_sellers, use_container_width=True, hide_index=True)
-                else:
-                    st.warning("目前無法從公開分點網頁取得賣超排行（可能受雲端機房 IP 限制）。")
-    else:
-        st.caption(f"資料日（上市 {mkt_scan['twse_date']}／上櫃 {mkt_scan['tpex_date']}）無符合「股價下跌且融資急殺」的重災股。")
-else:
-    st.caption("全市場融資掃描暫時無法連線至證交所／櫃買中心。")
-
-catalog = load_all_tw_stocks()
-
-search_col1, search_col2 = st.columns([3, 2])
-with search_col1:
-    user_query = st.text_input(
-        "🔍 搜尋個股（股號或公司名稱）",
-        value="2330",
-        placeholder="例如：2330、台積電、群聯",
-    )
-
-matches = resolve_stock_query(user_query, catalog)
-if not matches:
-    st.error(f"找不到符合「{user_query}」的上市櫃個股，請確認股號或公司名稱是否正確。")
-    st.stop()
-elif len(matches) == 1:
-    selected_stock = matches[0]
-else:
-    options_map = {f"{m['code']} {m['name']} ({m['market']})": m for m in matches}
-    with search_col2:
-        chosen_label = st.selectbox("請選擇標的：", list(options_map.keys()))
-        selected_stock = options_map[chosen_label]
-
-stock_id = selected_stock["code"]
-detected_name = selected_stock["name"]
-detected_market = selected_stock["market"]
-detected_close = selected_stock["close"]
-
-# -----------------------------------------------------------------------------
-# Sidebar Advanced Settings (Zero Demo/Fake Data)
-# -----------------------------------------------------------------------------
-st.sidebar.title("⚙️ 進階參數設定")
-
-data_source = st.sidebar.radio(
-    "資料來源",
-    ["即時抓取真實資料 (Yahoo + 證交所/櫃買 + 富邦)", "上傳 CSV 分點檔案"],
-    index=0,
-)
-
-market_type = st.sidebar.selectbox("市場別 / 融資成數預設", ["自動偵測", "上市 (60%)", "上櫃 (50%)", "自訂"], index=0)
-if market_type == "自動偵測":
-    default_ratio = 50 if detected_market == "上櫃" else 60
-elif market_type.startswith("上市"):
-    default_ratio = 60
-elif market_type.startswith("上櫃"):
-    default_ratio = 50
-else:
-    default_ratio = 60
-
-margin_ratio_pct = st.sidebar.slider("融資成數 (%)", min_value=10, max_value=80, value=default_ratio, step=5)
-maint_threshold_pct = st.sidebar.number_input("斷頭/追繳維持率門檻 (%)", min_value=100, max_value=170, value=130, step=1)
-
-# -----------------------------------------------------------------------------
-# Fetch Real Price, Real Stock Margin History, and Real Broker Branches
-# -----------------------------------------------------------------------------
-current_price: Optional[float] = None
-price_meta_label = "最新報價"
-margin_hist_df = pd.DataFrame()
-official_price_df = pd.DataFrame()
-stock_margin_stats: Optional[dict] = None
-methods_raw: Dict[str, Tuple[pd.DataFrame, str]] = {}
-branch_error_msg: Optional[str] = None
-
-# Always resolve real stock price first (never fall back to fake demo prices)
-official_price_df = fetch_official_daily_closes(stock_id, detected_market)
-yf_price, yf_date = fetch_yahoo_latest_price(stock_id, detected_market)
-
-if yf_price and yf_price > 0:
-    current_price = yf_price
-    price_meta_label = f"最新報價（Yahoo · {yf_date}）"
-elif not official_price_df.empty:
-    current_price = float(official_price_df["收盤價"].iloc[-1])
-    latest_d = official_price_df["日期"].iloc[-1].strftime("%Y/%m/%d")
-    price_meta_label = f"官方收盤價（{latest_d}）"
-elif detected_close and detected_close > 0:
-    current_price = float(detected_close)
-    price_meta_label = "交易所 OpenAPI 收盤價"
-
-if current_price is None or current_price <= 0:
-    st.error(f"目前無法取得 {stock_id} {detected_name} 的真實報價，請稍後重試。")
-    st.stop()
-
-if data_source.startswith("即時抓取"):
-    margin_hist_df = fetch_margin_history(stock_id, trading_days=120)
-    stock_margin_stats = compute_stock_margin_maintenance(
-        margin_hist_df, official_price_df, current_price, margin_ratio_pct, maint_threshold_pct
-    )
-
-    tp = detect_turning_points(margin_hist_df)
-    end_dt = tp["latest_date"]
-    targets = [
-        ("融資起增日", tp["min_bal_date"], end_dt),
-        ("波段爆量起算", tp["max_spike_date"], end_dt),
-        ("近60日波段", end_dt - timedelta(days=84), end_dt),
-    ]
-
-    for label, s_dt, e_dt in targets:
+@st.cache_data(ttl=900)
+def fetch_twse_latest_foreign_net() -> Tuple[Dict[str, int], Optional[str]]:
+    """
+    Fetch latest trading day TWSE T86 (三大法人買賣超日報) foreign investor net buy/sell (in lots/張).
+    Returns ({stock_code: foreign_net_lots}, date_str).
+    """
+    today = date.today()
+    for offset in range(7):
+        d = today - timedelta(days=offset)
+        if d.weekday() >= 5:
+            continue
+        ymd = d.strftime("%Y%m%d")
+        url = f"https://www.twse.com.tw/rwd/zh/fund/T86?date={ymd}&selectType=ALLBUT0999&response=json"
         try:
-            df_m, rng_str = fetch_fubon_dj_range_weighted(
-                stock_id, s_dt, e_dt, current_price, official_price_df, chunks=4
-            )
-            methods_raw[label] = (df_m, rng_str)
-        except Exception as e:
-            branch_error_msg = str(e)
-            break
-else:
-    uploaded = st.sidebar.file_uploader("上傳 CSV（欄位：分點名稱,買進張數,賣出張數,買進均價）", type=["csv"])
-    if uploaded is not None:
-        u_df = pd.read_csv(io.BytesIO(uploaded.read()))
-        methods_raw = {"自訂匯入": (u_df, uploaded.name)}
-    else:
-        branch_error_msg = "請在左側側邊欄上傳分點 CSV 檔案（欄位：分點名稱,買進張數,賣出張數,買進均價）。"
-
-methods_calc: Dict[str, Tuple[pd.DataFrame, dict, str]] = {}
-for label, (raw_df, rng_str) in methods_raw.items():
-    calc_df, summary = calculate_margin_metrics(raw_df, current_price, margin_ratio_pct, maint_threshold_pct)
-    methods_calc[label] = (calc_df, summary, rng_str)
-
-# -----------------------------------------------------------------------------
-# Hero Header Card
-# -----------------------------------------------------------------------------
-st.markdown(
-    f"""
-    <div class="hero-box">
-      <div class="hero-top">
-        <div>
-          <div class="stock-title">📡 {html.escape(stock_id)} {html.escape(detected_name)} <span style="font-size:0.85rem;color:#94a3b8;font-weight:500;">({html.escape(detected_market)})</span></div>
-          <div class="stock-sub">融資成數 {margin_ratio_pct}% · 追繳門檻 {maint_threshold_pct}% · 紅＝已破斷頭線 ｜ 橘＝再跌 8% 內觸發 ｜ 綠＝緩衝充足</div>
-        </div>
-        <div class="price-pill">
-          <div class="price-lbl">{html.escape(price_meta_label)}</div>
-          <div class="price-val">{current_price:,.1f} <span style="font-size:0.95rem;font-weight:500;color:#94a3b8;">元</span></div>
-        </div>
-      </div>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
-
-# -----------------------------------------------------------------------------
-# Section 1 (Primary): Stock-Level Actual Margin Maintenance & Call Trigger
-# -----------------------------------------------------------------------------
-st.subheader("🎯 個股真實融資維持率與全體斷頭線（排除外資與現股干擾）")
-
-if stock_margin_stats:
-    m_pct = stock_margin_stats["est_maint_pct"]
-    m_drop = stock_margin_stats["drop_to_call_pct"]
-    m_call = stock_margin_stats["est_call_price"]
-    m_cost = stock_margin_stats["est_avg_cost"]
-    m_bal = stock_margin_stats["margin_balance"]
-    m_usage = stock_margin_stats["margin_usage_pct"]
-    m_days = len(stock_margin_stats["history_df"])
-
-    if m_pct < maint_threshold_pct:
-        m_border, m_tcls, m_badge_cls, m_badge_txt = "border-danger", "text-danger", "badge-danger", "🔴 已破 130%"
-    elif m_pct < maint_threshold_pct + 15:
-        m_border, m_tcls, m_badge_cls, m_badge_txt = "border-warn", "text-warn", "badge-warn", "🟠 接近警戒"
-    else:
-        m_border, m_tcls, m_badge_cls, m_badge_txt = "border-safe", "text-safe", "badge-safe", "🟢 安全水位"
-
-    d_border = "border-danger" if m_drop >= 0 else ("border-warn" if m_drop > -8 else "border-safe")
-    d_tcls = "text-danger" if m_drop >= 0 else ("text-warn" if m_drop > -8 else "text-safe")
-    d_headline = f"已跌破 {m_drop:.1f}%" if m_drop >= 0 else f"再跌 {abs(m_drop):.1f}%"
-
-    mkt_maint = fetch_market_margin_maintenance()
-    if mkt_maint:
-        mk_r = mkt_maint["ratio_pct"]
-        mk_border = "border-danger" if mk_r < 140 else ("border-warn" if mk_r < 155 else "border-safe")
-        mk_tcls = "text-danger" if mk_r < 140 else ("text-warn" if mk_r < 155 else "text-safe")
-        mk_badge_cls = "badge-danger" if mk_r < 140 else ("badge-warn" if mk_r < 155 else "badge-safe")
-        mk_badge_txt = "🔴 大盤警戒" if mk_r < 140 else ("🟠 偏低震盪" if mk_r < 155 else "🟢 大盤健康")
-        mkt_card_html = f"""
-          <div class="official-card {mk_border}">
-            <div class="o-label"><span>大盤整體融資維持率</span><span class="badge {mk_badge_cls}">{mk_badge_txt}</span></div>
-            <div class="o-val {mk_tcls}">{mk_r:.2f}%</div>
-            <div class="o-sub">{mkt_maint['date']} · 融資增減 {mkt_maint['change_yi']} 億</div>
-          </div>
-        """
-    else:
-        mkt_card_html = ""
-
-    st.markdown(
-        f"""
-        <div class="official-grid">
-          <div class="official-card {m_border}">
-            <div class="o-label"><span>個股整體融資維持率</span><span class="badge {m_badge_cls}">{m_badge_txt}</span></div>
-            <div class="o-val {m_tcls}">{m_pct:.1f}%</div>
-            <div class="o-sub">融資平均成本約 {m_cost:,.1f} 元</div>
-          </div>
-          <div class="official-card {d_border}">
-            <div class="o-label"><span>全體融資 {maint_threshold_pct}% 斷頭線</span><span>近 {m_days} 日滾動</span></div>
-            <div class="o-val {d_tcls}">{d_headline}</div>
-            <div class="o-sub">整體斷頭價約 <strong>{m_call:,.1f} 元</strong></div>
-          </div>
-          <div class="official-card">
-            <div class="o-label"><span>個股最新融資餘額</span><span>{stock_margin_stats['latest_date'].strftime('%Y/%m/%d')}</span></div>
-            <div class="o-val text-sky">{m_bal:,} <span style="font-size:0.95rem;color:#94a3b8;">張</span></div>
-            <div class="o-sub">融資使用率：{m_usage:.2f}%</div>
-          </div>
-          {mkt_card_html}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-else:
-    st.warning("目前無法抓取該股的融資買賣歷史明細（可能無信用交易資格或雲端連線受限）。")
-
-st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-
-# -----------------------------------------------------------------------------
-# Section 2 (Secondary): 3-Method Broker Branch Reference Cards
-# -----------------------------------------------------------------------------
-st.subheader("🏦 輔助參考：主力買超分點推估斷頭防線")
-
-if branch_error_msg or not methods_calc:
-    st.error(branch_error_msg or "目前查無真實分點資料，請稍後重試或改用本機網路執行 `streamlit run app.py`。")
-else:
-    st.caption("提醒：分點買賣超包含現股與法人部位，僅供輔助觀察主力成本壓力帶；實際融資斷頭水位請以上方「個股真實融資維持率」為主。")
-    cols = st.columns(len(methods_calc))
-    for col, (label, (_, summary, rng_str)) in zip(cols, methods_calc.items()):
-        with col:
-            st.markdown(render_risk_card(label, rng_str, summary), unsafe_allow_html=True)
-
-    st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
-
-    st.subheader("📉 下跌斷頭水位圖與分點明細")
-    tabs = st.tabs(list(methods_calc.keys()))
-    for tab, (label, (calc_df, summary, rng_str)) in zip(tabs, methods_calc.items()):
-        with tab:
-            if calc_df.empty or not summary or summary["wall_df"].empty:
-                st.info("此區間查無淨買超分點資料。")
+            resp = requests.get(url, headers=HEADERS, timeout=12).json()
+            if resp.get("stat") != "OK" or not resp.get("data"):
                 continue
+            fields = resp.get("fields", [])
+            # Find 外陸資買賣超股數(不含外資自營商) column index
+            f_idx = 4
+            for i, f in enumerate(fields):
+                if "外陸資買賣超股數" in f:
+                    f_idx = i
+                    break
+            net_map: Dict[str, int] = {}
+            for row in resp["data"]:
+                if len(row) <= f_idx:
+                    continue
+                code = str(row[0]).strip()
+                shares = _parse_float(row[f_idx])
+                if code and shares is not None:
+                    net_map[code] = int(round(shares / 1000.0))
+            if net_map:
+                return net_map, d.strftime("%Y/%m/%d")
+        except Exception:
+            continue
+    return {}, None
 
-            wall_df = summary["wall_df"]
-            st.caption(f"{label}（{rng_str}）— 各價位斷頭賣壓張數（由高價往下排列）")
-            fig = px.bar(
-                wall_df,
-                x="潛在斷頭張數",
-                y="價位區間",
+
+@st.cache_data(ttl=600)
+def fetch_finmind_gov_bank(token: str, start_date: str) -> pd.DataFrame:
+    """Optional FinMind API fetcher for TaiwanstockGovernmentBankBuySell when user supplies token."""
+    if not token.strip():
+        return pd.DataFrame()
+    try:
+        url = "https://api.finmindtrade.com/api/v4/data"
+        params = {
+            "dataset": "TaiwanstockGovernmentBankBuySell",
+            "start_date": start_date,
+            "token": token.strip(),
+        }
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=15).json()
+        if resp.get("status") == 200 and resp.get("data"):
+            return pd.DataFrame(resp["data"])
+    except Exception:
+        pass
+    return pd.DataFrame()
+
+
+def enrich_nsf_buy_df(
+    df: pd.DataFrame,
+    mode: str,
+    foreign_net_map: Dict[str, int],
+) -> pd.DataFrame:
+    """Compute one-sided buying purity (%), NTD billion/lots formatting, and foreign-selling counter-trade signal."""
+    if df.empty:
+        return pd.DataFrame()
+
+    out = df.copy()
+    total_vol = (out["買進"] + out["賣出"]).replace(0, pd.NA)
+    out["單邊純度(%)"] = ((out["買進"] / total_vol) * 100.0).fillna(0.0).round(1)
+
+    if mode == "E":
+        # MoneyDJ amount unit is 千元 (NTD thousands) -> / 100,000 = 億元
+        out["買進(億)"] = (out["買進"] / 100000.0).round(2)
+        out["賣出(億)"] = (out["賣出"] / 100000.0).round(2)
+        out["淨買超(億)"] = (out["差額"] / 100000.0).round(2)
+    else:
+        out["買進(張)"] = out["買進"].round(0).astype(int)
+        out["賣出(張)"] = out["賣出"].round(0).astype(int)
+        out["淨買超(張)"] = out["差額"].round(0).astype(int)
+
+    out["最新外資(張)"] = out["股號"].map(foreign_net_map)
+
+    def _classify_signal(row: pd.Series) -> str:
+        purity = float(row["單邊純度(%)"])
+        f_net = row["最新外資(張)"]
+        is_foreign_sell = pd.notna(f_net) and float(f_net) < 0
+        if purity >= 90.0 and is_foreign_sell:
+            return "🛡️ 極高疑似護盤（外資對作）"
+        if purity >= 90.0:
+            return "🔴 極高單邊買盤"
+        if purity >= 75.0:
+            return "🟠 偏多承接"
+        return "🔵 一般進出"
+
+    out["護盤訊號"] = out.apply(_classify_signal, axis=1)
+    sort_col = "淨買超(億)" if mode == "E" else "淨買超(張)"
+    out = out.sort_values(by=sort_col, ascending=False).reset_index(drop=True)
+    return out
+
+
+def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
+    """Render the integrated National Stabilization Fund (國安基金) tracking dashboard."""
+    st.subheader("🛡️ 國安基金動向追蹤（臺銀 1040 核心分點 & 八大官股）")
+    st.caption(
+        "說明：國安基金護盤期間不會公布官方即時明細，市場以「臺銀證券總公司（1040）」為核心代理分點，"
+        "搭配「單邊買進純度（買進 ÷ 總進出）」與「外資賣超對作」過濾高純度護盤訊號。"
+    )
+
+    c1, c2, c3 = st.columns([2, 2, 2])
+    with c1:
+        query_scope = st.radio(
+            "查詢區間",
+            ["最新單日", "護盤波段累計"],
+            horizontal=True,
+            key="nsf_query_scope",
+        )
+    with c2:
+        rank_mode_label = st.radio(
+            "排行口徑",
+            ["金額（億元）", "張數（張）"],
+            horizontal=True,
+            key="nsf_rank_mode",
+        )
+    with c3:
+        broker_scope = st.selectbox(
+            "追蹤分點範圍",
+            [
+                "臺銀總公司 (1040) 核心專區",
+                "五大純官股合計 (臺銀/土銀/合庫/彰銀/臺企銀)",
+                "八大官股總公司合計",
+            ],
+            index=0,
+            key="nsf_broker_scope",
+        )
+
+    mode = "E" if rank_mode_label.startswith("金額") else "B"
+    start_dt: Optional[date] = None
+    end_dt: Optional[date] = None
+    if query_scope == "護盤波段累計":
+        dc1, dc2 = st.columns(2)
+        with dc1:
+            start_dt = st.date_input(
+                "護盤起算日（預設本次第 10 度護盤 2026-11-09）",
+                value=date(2026, 11, 9),
+                key="nsf_start_dt",
+            )
+        with dc2:
+            end_dt = st.date_input(
+                "截止日",
+                value=date.today(),
+                key="nsf_end_dt",
+            )
+
+    # Determine which broker codes to query
+    if broker_scope.startswith("臺銀"):
+        target_brokers = [PUBLIC_BANK_BROKERS[0]]
+    elif broker_scope.startswith("五大"):
+        target_brokers = [b for b in PUBLIC_BANK_BROKERS if b["pure"]]
+    else:
+        target_brokers = PUBLIC_BANK_BROKERS
+
+    with st.spinner("正在即時抓取官股分點進出與外資對作數據..."):
+        foreign_net_map, foreign_date = fetch_twse_latest_foreign_net()
+        agg_buy: Dict[Tuple[str, str], dict] = {}
+        agg_sell: Dict[Tuple[str, str], dict] = {}
+        ok_brokers: List[str] = []
+        failed_brokers: List[str] = []
+        detected_date = "--"
+
+        for b in target_brokers:
+            res = fetch_broker_zgb_ranking(b["code"], mode=mode, start_dt=start_dt, end_dt=end_dt)
+            if res["ok"]:
+                ok_brokers.append(f"{b['name']}({b['code']})")
+                if detected_date == "--" and res["date_str"]:
+                    detected_date = res["date_str"]
+                for _, r in res["buy_df"].iterrows():
+                    key = (str(r["股號"]), str(r["名稱"]))
+                    if key not in agg_buy:
+                        agg_buy[key] = {"股號": key[0], "名稱": key[1], "買進": 0.0, "賣出": 0.0, "差額": 0.0}
+                    agg_buy[key]["買進"] += float(r["買進"])
+                    agg_buy[key]["賣出"] += float(r["賣出"])
+                    agg_buy[key]["差額"] += float(r["差額"])
+                for _, r in res["sell_df"].iterrows():
+                    key = (str(r["股號"]), str(r["名稱"]))
+                    if key not in agg_sell:
+                        agg_sell[key] = {"股號": key[0], "名稱": key[1], "買進": 0.0, "賣出": 0.0, "差額": 0.0}
+                    agg_sell[key]["買進"] += float(r["買進"])
+                    agg_sell[key]["賣出"] += float(r["賣出"])
+                    agg_sell[key]["差額"] += float(r["差額"])
+            else:
+                failed_brokers.append(f"{b['name']}({b['code']})")
+
+    if not ok_brokers:
+        st.error(
+            "目前無法從公開券商分點網站取得官股進出資料（可能受雲端機房 IP 限制或網站暫時無回應）。"
+            "建議於本機執行 `streamlit run app.py`，或在左側側邊欄填入 FinMind API Token 啟用備援。"
+        )
+    else:
+        buy_df = enrich_nsf_buy_df(pd.DataFrame(list(agg_buy.values())), mode=mode, foreign_net_map=foreign_net_map)
+        sell_df = pd.DataFrame(list(agg_sell.values()))
+
+        # Top KPI Summary Cards
+        unit_lbl = "億元" if mode == "E" else "張"
+        val_col = "淨買超(億)" if mode == "E" else "淨買超(張)"
+        total_top_buy = float(buy_df[val_col].sum()) if not buy_df.empty else 0.0
+        high_pure_df = buy_df[buy_df["單邊純度(%)"] >= 85.0] if not buy_df.empty else pd.DataFrame()
+        high_pure_cnt = len(high_pure_df)
+
+        # Highlight 2330 TSMC
+        tsmc_row = buy_df[buy_df["股號"] == "2330"] if not buy_df.empty else pd.DataFrame()
+        if not tsmc_row.empty:
+            t0 = tsmc_row.iloc[0]
+            tsmc_val_str = f"{t0[val_col]:,.2f} 億" if mode == "E" else f"{int(t0[val_col]):,} 張"
+            tsmc_sub_str = f"單邊買進純度 <strong>{t0['單邊純度(%)']:.1f}%</strong>"
+            tsmc_border = "border-danger" if t0["單邊純度(%)"] >= 90 else "border-warn"
+            tsmc_tcls = "text-danger" if t0["單邊純度(%)"] >= 90 else "text-warn"
+        else:
+            tsmc_val_str = "未入前榜"
+            tsmc_sub_str = "此區間買超前榜未見 2330"
+            tsmc_border = ""
+            tsmc_tcls = "text-sky"
+
+        top1_str = (
+            f"{buy_df.iloc[0]['股號']} {buy_df.iloc[0]['名稱']}"
+            if not buy_df.empty
+            else "--"
+        )
+        counter_cnt = (
+            int((buy_df.head(10)["最新外資(張)"].fillna(0) < 0).sum())
+            if not buy_df.empty
+            else 0
+        )
+        total_top_str = f"{total_top_buy:,.2f}" if mode == "E" else f"{total_top_buy:,.0f}"
+
+        st.markdown(
+            f"""
+            <div class="official-grid">
+              <div class="official-card border-warn">
+                <div class="o-label"><span>前榜買超合計（{html.escape(', '.join(ok_brokers[:2]))}{' 等' if len(ok_brokers)>2 else ''}）</span><span>{html.escape(detected_date)}</span></div>
+                <div class="o-val text-warn">{total_top_str} <span style="font-size:0.9rem;color:#94a3b8;">{unit_lbl}</span></div>
+                <div class="o-sub">買超第 1 名：<strong>{html.escape(top1_str)}</strong></div>
+              </div>
+              <div class="official-card {tsmc_border}">
+                <div class="o-label"><span>台積電 (2330) 官股動向</span><span>核心權值指標</span></div>
+                <div class="o-val {tsmc_tcls}">{html.escape(tsmc_val_str)}</div>
+                <div class="o-sub">{tsmc_sub_str}</div>
+              </div>
+              <div class="official-card border-danger">
+                <div class="o-label"><span>高純度單邊護盤股</span><span>純度 ≥ 85%</span></div>
+                <div class="o-val text-danger">{high_pure_cnt} <span style="font-size:0.9rem;color:#94a3b8;">檔</span></div>
+                <div class="o-sub">前 10 大買超中 <strong>{counter_cnt} 檔</strong>與外資對作（外資日：{html.escape(foreign_date or '暫無')}）</div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if failed_brokers:
+            st.caption(f"部分分點暫無回應（已略過）：{', '.join(failed_brokers)}")
+
+        # Chart: Top 15 Buy Ranking by Selected Public Broker(s)
+        if not buy_df.empty:
+            top15 = buy_df.head(15).copy()
+            top15["標的"] = top15["股號"] + " " + top15["名稱"]
+            top15["純度分級"] = top15["單邊純度(%)"].apply(
+                lambda p: "90%+ 極高純度" if p >= 90 else ("75~90% 偏多承接" if p >= 75 else "<75% 一般進出")
+            )
+            top15 = top15.iloc[::-1]
+
+            st.caption(f"官股買超前 15 大標的（{detected_date} · 依單邊買進純度上色，越紅越接近單邊護盤）")
+            fig_nsf = px.bar(
+                top15,
+                x=val_col,
+                y="標的",
                 orientation="h",
-                color="風險等級",
-                text="潛在斷頭張數",
+                color="純度分級",
+                text=val_col,
                 color_discrete_map={
-                    "已觸發斷頭": "#f43f5e",
-                    "高危警戒": "#f59e0b",
-                    "安全緩衝": "#10b981",
+                    "90%+ 極高純度": "#f43f5e",
+                    "75~90% 偏多承接": "#f59e0b",
+                    "<75% 一般進出": "#38bdf8",
                 },
             )
-            fig.update_traces(texttemplate="%{text:,} 張", textposition="outside", cliponaxis=False)
-            fig.update_layout(
-                height=320,
-                margin=dict(l=6, r=58, t=38, b=10),
+            txt_fmt = "%{text:,.2f} 億" if mode == "E" else "%{text:,} 張"
+            fig_nsf.update_traces(texttemplate=txt_fmt, textposition="outside", cliponaxis=False)
+            fig_nsf.update_layout(
+                height=420,
+                margin=dict(l=6, r=68, t=38, b=10),
                 dragmode=False,
-                legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
-                xaxis=dict(fixedrange=True, title="潛在斷頭賣壓 (張)"),
+                legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0, title=""),
+                xaxis=dict(fixedrange=True, title=f"淨買超 ({unit_lbl})"),
                 yaxis=dict(fixedrange=True, title=""),
             )
-            st.plotly_chart(fig, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+            st.plotly_chart(fig_nsf, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
 
-            st.dataframe(calc_df, use_container_width=True, hide_index=True)
+            display_cols = (
+                ["股號", "名稱", "買進(億)", "賣出(億)", "淨買超(億)", "單邊純度(%)", "最新外資(張)", "護盤訊號"]
+                if mode == "E"
+                else ["股號", "名稱", "買進(張)", "賣出(張)", "淨買超(張)", "單邊純度(%)", "最新外資(張)", "護盤訊號"]
+            )
+            st.dataframe(buy_df[display_cols], use_container_width=True, hide_index=True)
 
-    if len(methods_calc) > 1:
-        with st.expander("📋 展開：各分點三種基準斷頭價並排對照表", expanded=False):
-            merged_df: Optional[pd.DataFrame] = None
-            for label, (calc_df, _, _) in methods_calc.items():
-                if calc_df.empty:
+        if not sell_df.empty:
+            with st.expander(f"📤 展開：同期官股賣超排行（共 {len(sell_df)} 檔，觀察是否逢高調節）", expanded=False):
+                s_show = sell_df.copy()
+                if mode == "E":
+                    s_show["淨賣超(億)"] = (s_show["差額"] / 100000.0).round(2)
+                    s_show = s_show.sort_values(by="淨賣超(億)", ascending=True)
+                    st.dataframe(s_show[["股號", "名稱", "淨賣超(億)"]], use_container_width=True, hide_index=True)
+                else:
+                    s_show["淨賣超(張)"] = s_show["差額"].round(0).astype(int)
+                    s_show = s_show.sort_values(by="淨賣超(張)", ascending=True)
+                    st.dataframe(s_show[["股號", "名稱", "淨賣超(張)"]], use_container_width=True, hide_index=True)
+
+    st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+
+    # Section B: On-Demand 8 Public Banks Divergence Scanner
+    st.subheader("🏦 八大官股總公司火力對比（抓出臺銀獨撐 vs 他行調節）")
+    if st.button("🔍 一鍵掃描八大官股總公司買賣超對比", key="btn_scan_8banks"):
+        bank_rows = []
+        with st.spinner("正在逐家掃描八大官股總公司分點（金額口徑）..."):
+            for b in PUBLIC_BANK_BROKERS:
+                res = fetch_broker_zgb_ranking(b["code"], mode="E", start_dt=start_dt, end_dt=end_dt)
+                if not res["ok"]:
                     continue
-                sub = calc_df[["分點名稱", "淨買超(張)", "斷頭價位(元)", "距斷頭跌幅(%)"]].rename(
-                    columns={
-                        "淨買超(張)": f"{label}_買超(張)",
-                        "斷頭價位(元)": f"{label}_斷頭價",
-                        "距斷頭跌幅(%)": f"{label}_距斷頭%",
+                b_sum = float(res["buy_df"]["差額"].sum()) / 100000.0 if not res["buy_df"].empty else 0.0
+                s_sum = float(res["sell_df"]["差額"].sum()) / 100000.0 if not res["sell_df"].empty else 0.0
+                net_yi = round(b_sum + s_sum, 2)
+                bank_rows.append(
+                    {
+                        "券商分點": f"{b['name']} ({b['code']})",
+                        "分層": b["tier"],
+                        "前榜買超合計(億)": round(b_sum, 2),
+                        "前榜賣超合計(億)": round(s_sum, 2),
+                        "前榜淨額(億)": net_yi,
                     }
                 )
-                merged_df = sub if merged_df is None else pd.merge(merged_df, sub, on="分點名稱", how="outer")
+        if bank_rows:
+            bdf = pd.DataFrame(bank_rows).sort_values(by="前榜淨額(億)", ascending=True)
+            bdf["方向"] = bdf["前榜淨額(億)"].apply(lambda x: "淨買超" if x >= 0 else "淨賣超")
+            fig_8b = px.bar(
+                bdf,
+                x="前榜淨額(億)",
+                y="券商分點",
+                orientation="h",
+                color="方向",
+                text="前榜淨額(億)",
+                color_discrete_map={"淨買超": "#f43f5e", "淨賣超": "#10b981"},
+            )
+            fig_8b.update_traces(texttemplate="%{text:+,.2f} 億", textposition="outside", cliponaxis=False)
+            fig_8b.update_layout(
+                height=320,
+                margin=dict(l=6, r=68, t=32, b=10),
+                dragmode=False,
+                legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
+                xaxis=dict(fixedrange=True, title="前榜淨買賣超 (億元)"),
+                yaxis=dict(fixedrange=True, title=""),
+            )
+            st.plotly_chart(fig_8b, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+            st.dataframe(bdf.sort_values(by="前榜淨額(億)", ascending=False), use_container_width=True, hide_index=True)
+        else:
+            st.warning("目前無法連線至公開券商分點頁面，請稍後重試或改用本機執行。")
 
-            if merged_df is not None and not merged_df.empty:
-                first_price_col = [c for c in merged_df.columns if c.endswith("_斷頭價")][0]
-                merged_df = merged_df.sort_values(by=first_price_col, ascending=False).reset_index(drop=True)
-                st.dataframe(merged_df, use_container_width=True, hide_index=True)
+    st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
 
-if stock_margin_stats is not None:
-    with st.expander("📈 展開：個股近期融資維持率走勢（120 日滾動）", expanded=False):
-        hist_df = stock_margin_stats["history_df"]
-        fig_m = px.line(
-            hist_df,
-            x="日期",
-            y="推估融資維持率(%)",
-            markers=True,
-            labels={"日期": "交易日", "推估融資維持率(%)": "推估維持率 (%)"},
+    # Section C: Single-Stock NSF Cost & P&L Estimator
+    st.subheader("🎯 單檔個股「國安基金護盤成本」推估")
+    sc1, sc2 = st.columns([2, 2])
+    with sc1:
+        nsf_stock_q = st.text_input("輸入欲查個股（股號或名稱）", value="2330", key="nsf_single_stock")
+    with sc2:
+        nsf_cost_start = st.date_input("護盤波段起算日", value=date(2026, 11, 9), key="nsf_cost_start")
+
+    if st.button("📈 計算該股官股分點波段成本與帳面損益", key="btn_calc_nsf_cost"):
+        c_matches = resolve_stock_query(nsf_stock_q, catalog)
+        if not c_matches:
+            st.error(f"找不到符合「{nsf_stock_q}」的上市櫃個股。")
+        else:
+            st_obj = c_matches[0]
+            sid, sname, smkt = st_obj["code"], st_obj["name"], st_obj["market"]
+            with st.spinner(f"正在計算 {sid} {sname} 官股分點波段成本..."):
+                p_df = fetch_official_daily_closes(sid, smkt)
+                yf_p, _ = fetch_yahoo_latest_price(sid, smkt)
+                cur_p = yf_p or (float(p_df["收盤價"].iloc[-1]) if not p_df.empty else st_obj["close"])
+                try:
+                    raw_b_df, rng_txt = fetch_fubon_dj_range_weighted(
+                        sid, nsf_cost_start, date.today(), cur_p or 0.0, p_df, chunks=4
+                    )
+                    pub_keywords = tuple(b["name"] for b in PUBLIC_BANK_BROKERS)
+                    pub_only = raw_b_df[raw_b_df["分點名稱"].apply(lambda x: any(k in str(x) for k in pub_keywords))].copy()
+                    if pub_only.empty:
+                        st.info(f"{sid} {sname} 在 {rng_txt} 期間，前 30 大買超分點中未見八大官股進場。")
+                    else:
+                        pub_only["淨買超(張)"] = pub_only["買進張數"] - pub_only["賣出張數"]
+                        pub_only["推估投入(億)"] = ((pub_only["淨買超(張)"] * pub_only["買進均價"] * 1000.0) / 1e8).round(2)
+                        if cur_p and cur_p > 0:
+                            pub_only["帳面損益(%)"] = (((cur_p - pub_only["買進均價"]) / pub_only["買進均價"]) * 100.0).round(2)
+                        st.caption(f"{sid} {sname}（最新參考價：{cur_p:,.1f} 元 · 區間：{rng_txt}）")
+                        st.dataframe(pub_only.sort_values(by="淨買超(張)", ascending=False), use_container_width=True, hide_index=True)
+                except Exception as exc:
+                    st.error(f"計算失敗：{exc}")
+
+    # Section D: Optional FinMind Backup Section
+    if finmind_token.strip():
+        with st.expander("🔌 FinMind 八大行庫官方 API 備援資料（近 14 日）", expanded=False):
+            fm_start = (date.today() - timedelta(days=14)).strftime("%Y-%m-%d")
+            fm_df = fetch_finmind_gov_bank(finmind_token, fm_start)
+            if not fm_df.empty:
+                st.dataframe(fm_df.tail(50), use_container_width=True, hide_index=True)
+            else:
+                st.warning("FinMind 回傳空資料，請確認 Token 是否有效或具該資料集權限。")
+
+
+def render_margin_radar_tab(catalog: List[dict]) -> None:
+
+    # -----------------------------------------------------------------------------
+    # -----------------------------------------------------------------------------
+    # Top Market-Wide Dashboard: TAIEX Liquidation Wave + Listed/OTC Daily Scan
+    # -----------------------------------------------------------------------------
+    mkt_scan = fetch_market_daily_liquidation_scan()
+    official_tx = mkt_scan.get("taiex_official") if mkt_scan else None
+    if official_tx:
+        taiex_val = official_tx["close"]
+        taiex_chg = official_tx["chg_pct"]
+        taiex_date = official_tx["date_str"]
+    else:
+        taiex_val, taiex_chg, taiex_date = fetch_taiex_latest()
+    mkt_maint_top = fetch_market_margin_maintenance()
+
+    # If KGI/PSCNet is blocked by cloud IP, use exact official TWSE MI_MARGN computed maintenance ratio!
+    if not mkt_maint_top and mkt_scan and mkt_scan.get("twse_calc_maint_pct"):
+        mkt_maint_top = {
+            "date": mkt_scan["twse_date"],
+            "ratio_pct": mkt_scan["twse_calc_maint_pct"],
+            "change_yi": f"餘額 {mkt_scan['twse_loan_yi']:,.0f}" if mkt_scan.get("twse_loan_yi") else "--",
+            "source": "證交所官方實算",
+        }
+
+    st.subheader("🚨 台股大盤大宗斷頭潮評估 & 當日疑似斷頭掃描（上市＋上櫃）")
+
+    if taiex_val and mkt_maint_top:
+        cur_r = mkt_maint_top["ratio_pct"]
+        # 140% = 恐慌斷頭開始, 130% = 全面大宗斷頭潮
+        drop_140 = (140.0 / cur_r - 1.0) * 100.0
+        pts_140 = taiex_val * (140.0 / cur_r)
+        drop_130 = (130.0 / cur_r - 1.0) * 100.0
+        pts_130 = taiex_val * (130.0 / cur_r)
+
+        b140 = "border-danger" if drop_140 >= 0 else ("border-warn" if drop_140 > -7 else "border-safe")
+        t140 = "text-danger" if drop_140 >= 0 else ("text-warn" if drop_140 > -7 else "text-safe")
+        h140 = f"已觸及（{cur_r:.1f}%）" if drop_140 >= 0 else f"再跌 {abs(drop_140):.1f}%"
+
+        b130 = "border-danger" if drop_130 >= 0 else ("border-warn" if drop_130 > -12 else "border-safe")
+        t130 = "text-danger" if drop_130 >= 0 else ("text-warn" if drop_130 > -12 else "text-safe")
+        h130 = f"已引爆（{cur_r:.1f}%）" if drop_130 >= 0 else f"再跌 {abs(drop_130):.1f}%"
+
+        st.markdown(
+            f"""
+            <div class="official-grid">
+              <div class="official-card">
+                <div class="o-label"><span>加權指數（{taiex_chg:+.2f}%）</span><span>{taiex_date}</span></div>
+                <div class="o-val text-sky">{taiex_val:,.0f} <span style="font-size:0.9rem;color:#94a3b8;">點</span></div>
+                <div class="o-sub">大盤維持率 <strong>{cur_r:.2f}%</strong>（{mkt_maint_top['source']} {mkt_maint_top['date']}）</div>
+              </div>
+              <div class="official-card {b140}">
+                <div class="o-label"><span>① 恐慌斷頭警戒（大盤 140%）</span><span>中小型股開始連環追繳</span></div>
+                <div class="o-val {t140}">{h140}</div>
+                <div class="o-sub">約落在加權 <strong>{pts_140:,.0f} 點</strong> 附近</div>
+              </div>
+              <div class="official-card {b130}">
+                <div class="o-label"><span>② 全面大宗斷頭潮（大盤 130%）</span><span>全市場多殺多極端區</span></div>
+                <div class="o-val {t130}">{h130}</div>
+                <div class="o-sub">約落在加權 <strong>{pts_130:,.0f} 點</strong> 附近</div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-        fig_m.add_hline(y=maint_threshold_pct, line_dash="dash", line_color="#f43f5e", annotation_text=f"{maint_threshold_pct}% 追繳線")
-        fig_m.update_layout(
-            height=260,
-            margin=dict(l=10, r=10, t=25, b=10),
-            dragmode=False,
-            xaxis=dict(fixedrange=True),
-            yaxis=dict(fixedrange=True),
+    elif taiex_val:
+        st.caption(f"加權指數最新：**{taiex_val:,.0f} 點**（{taiex_date}，{taiex_chg:+.2f}%）；大盤融資維持率來源暫時受限。")
+
+    if mkt_scan:
+        sc_border = "border-danger" if mkt_scan["grand_pct"] >= 15 else ("border-warn" if mkt_scan["grand_pct"] >= 5 else "border-safe")
+        sc_tcls = "text-danger" if mkt_scan["grand_pct"] >= 15 else ("text-warn" if mkt_scan["grand_pct"] >= 5 else "text-safe")
+
+        st.markdown(
+            f"""
+            <div class="official-grid">
+              <div class="official-card {sc_border}">
+                <div class="o-label"><span>上市＋上櫃當日疑似斷頭</span><span>跌≥2%且融資減≥5%</span></div>
+                <div class="o-val {sc_tcls}">{mkt_scan['grand_hit']} <span style="font-size:0.95rem;color:#94a3b8;">/ {mkt_scan['grand_total']} 檔</span></div>
+                <div class="o-sub">佔全台融資股 <strong>{mkt_scan['grand_pct']:.2f}%</strong></div>
+              </div>
+              <div class="official-card">
+                <div class="o-label"><span>上市（TWSE）</span><span>資料日 {mkt_scan['twse_date']}</span></div>
+                <div class="o-val text-warn">{mkt_scan['twse_hit']} <span style="font-size:0.9rem;color:#94a3b8;">/ {mkt_scan['twse_total']} 檔</span></div>
+                <div class="o-sub">佔上市融資股 <strong>{mkt_scan['twse_pct']:.2f}%</strong></div>
+              </div>
+              <div class="official-card">
+                <div class="o-label"><span>上櫃（TPEx）</span><span>資料日 {mkt_scan['tpex_date']}</span></div>
+                <div class="o-val text-warn">{mkt_scan['tpex_hit']} <span style="font-size:0.9rem;color:#94a3b8;">/ {mkt_scan['tpex_total']} 檔</span></div>
+                <div class="o-sub">佔上櫃融資股 <strong>{mkt_scan['tpex_pct']:.2f}%</strong></div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
-        st.plotly_chart(fig_m, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+
+        washout_df = mkt_scan["washout_df"]
+        if not washout_df.empty:
+            with st.expander(f"📋 展開：當日疑似斷頭重災股排行（上市＋上櫃，共 {len(washout_df)} 檔）與分點掃描", expanded=False):
+                m_filter = st.radio("篩選市場", ["全部", "上市", "上櫃"], horizontal=True)
+                show_w = washout_df if m_filter == "全部" else washout_df[washout_df["市場"] == m_filter]
+                st.dataframe(show_w.head(20), use_container_width=True, hide_index=True)
+                top5_codes = tuple(show_w["股號"].head(5).tolist())
+                if top5_codes and st.button("🔍 一鍵掃描前 5 大重災股：哪家分點砍最多"):
+                    with st.spinner("正在掃描前 5 大重災股賣超分點..."):
+                        top_sellers = scan_top_sell_brokers_for_stocks(top5_codes)
+                    if not top_sellers.empty:
+                        st.caption(f"統計標的：{', '.join(top5_codes)}（依最新一日賣超張數加總排行）")
+                        st.dataframe(top_sellers, use_container_width=True, hide_index=True)
+                    else:
+                        st.warning("目前無法從公開分點網頁取得賣超排行（可能受雲端機房 IP 限制）。")
+        else:
+            st.caption(f"資料日（上市 {mkt_scan['twse_date']}／上櫃 {mkt_scan['tpex_date']}）無符合「股價下跌且融資急殺」的重災股。")
+    else:
+        st.caption("全市場融資掃描暫時無法連線至證交所／櫃買中心。")
+
+
+    search_col1, search_col2 = st.columns([3, 2])
+    with search_col1:
+        user_query = st.text_input(
+            "🔍 搜尋個股（股號或公司名稱）",
+            value="2330",
+            placeholder="例如：2330、台積電、群聯",
+        )
+
+    matches = resolve_stock_query(user_query, catalog)
+    if not matches:
+        st.error(f"找不到符合「{user_query}」的上市櫃個股，請確認股號或公司名稱是否正確。")
+        return
+    elif len(matches) == 1:
+        selected_stock = matches[0]
+    else:
+        options_map = {f"{m['code']} {m['name']} ({m['market']})": m for m in matches}
+        with search_col2:
+            chosen_label = st.selectbox("請選擇標的：", list(options_map.keys()))
+            selected_stock = options_map[chosen_label]
+
+    stock_id = selected_stock["code"]
+    detected_name = selected_stock["name"]
+    detected_market = selected_stock["market"]
+    detected_close = selected_stock["close"]
+
+    # -----------------------------------------------------------------------------
+    # Sidebar Advanced Settings (Zero Demo/Fake Data)
+    # -----------------------------------------------------------------------------
+    st.sidebar.title("⚙️ 進階參數設定")
+
+    data_source = st.sidebar.radio(
+        "資料來源",
+        ["即時抓取真實資料 (Yahoo + 證交所/櫃買 + 富邦)", "上傳 CSV 分點檔案"],
+        index=0,
+    )
+
+    market_type = st.sidebar.selectbox("市場別 / 融資成數預設", ["自動偵測", "上市 (60%)", "上櫃 (50%)", "自訂"], index=0)
+    if market_type == "自動偵測":
+        default_ratio = 50 if detected_market == "上櫃" else 60
+    elif market_type.startswith("上市"):
+        default_ratio = 60
+    elif market_type.startswith("上櫃"):
+        default_ratio = 50
+    else:
+        default_ratio = 60
+
+    margin_ratio_pct = st.sidebar.slider("融資成數 (%)", min_value=10, max_value=80, value=default_ratio, step=5)
+    maint_threshold_pct = st.sidebar.number_input("斷頭/追繳維持率門檻 (%)", min_value=100, max_value=170, value=130, step=1)
+
+    # -----------------------------------------------------------------------------
+    # Fetch Real Price, Real Stock Margin History, and Real Broker Branches
+    # -----------------------------------------------------------------------------
+    current_price: Optional[float] = None
+    price_meta_label = "最新報價"
+    margin_hist_df = pd.DataFrame()
+    official_price_df = pd.DataFrame()
+    stock_margin_stats: Optional[dict] = None
+    methods_raw: Dict[str, Tuple[pd.DataFrame, str]] = {}
+    branch_error_msg: Optional[str] = None
+
+    # Always resolve real stock price first (never fall back to fake demo prices)
+    official_price_df = fetch_official_daily_closes(stock_id, detected_market)
+    yf_price, yf_date = fetch_yahoo_latest_price(stock_id, detected_market)
+
+    if yf_price and yf_price > 0:
+        current_price = yf_price
+        price_meta_label = f"最新報價（Yahoo · {yf_date}）"
+    elif not official_price_df.empty:
+        current_price = float(official_price_df["收盤價"].iloc[-1])
+        latest_d = official_price_df["日期"].iloc[-1].strftime("%Y/%m/%d")
+        price_meta_label = f"官方收盤價（{latest_d}）"
+    elif detected_close and detected_close > 0:
+        current_price = float(detected_close)
+        price_meta_label = "交易所 OpenAPI 收盤價"
+
+    if current_price is None or current_price <= 0:
+        st.error(f"目前無法取得 {stock_id} {detected_name} 的真實報價，請稍後重試。")
+        return
+
+    if data_source.startswith("即時抓取"):
+        margin_hist_df = fetch_margin_history(stock_id, trading_days=120)
+        stock_margin_stats = compute_stock_margin_maintenance(
+            margin_hist_df, official_price_df, current_price, margin_ratio_pct, maint_threshold_pct
+        )
+
+        tp = detect_turning_points(margin_hist_df)
+        end_dt = tp["latest_date"]
+        targets = [
+            ("融資起增日", tp["min_bal_date"], end_dt),
+            ("波段爆量起算", tp["max_spike_date"], end_dt),
+            ("近60日波段", end_dt - timedelta(days=84), end_dt),
+        ]
+
+        for label, s_dt, e_dt in targets:
+            try:
+                df_m, rng_str = fetch_fubon_dj_range_weighted(
+                    stock_id, s_dt, e_dt, current_price, official_price_df, chunks=4
+                )
+                methods_raw[label] = (df_m, rng_str)
+            except Exception as e:
+                branch_error_msg = str(e)
+                break
+    else:
+        uploaded = st.sidebar.file_uploader("上傳 CSV（欄位：分點名稱,買進張數,賣出張數,買進均價）", type=["csv"])
+        if uploaded is not None:
+            u_df = pd.read_csv(io.BytesIO(uploaded.read()))
+            methods_raw = {"自訂匯入": (u_df, uploaded.name)}
+        else:
+            branch_error_msg = "請在左側側邊欄上傳分點 CSV 檔案（欄位：分點名稱,買進張數,賣出張數,買進均價）。"
+
+    methods_calc: Dict[str, Tuple[pd.DataFrame, dict, str]] = {}
+    for label, (raw_df, rng_str) in methods_raw.items():
+        calc_df, summary = calculate_margin_metrics(raw_df, current_price, margin_ratio_pct, maint_threshold_pct)
+        methods_calc[label] = (calc_df, summary, rng_str)
+
+    # -----------------------------------------------------------------------------
+    # Hero Header Card
+    # -----------------------------------------------------------------------------
+    st.markdown(
+        f"""
+        <div class="hero-box">
+          <div class="hero-top">
+            <div>
+              <div class="stock-title">📡 {html.escape(stock_id)} {html.escape(detected_name)} <span style="font-size:0.85rem;color:#94a3b8;font-weight:500;">({html.escape(detected_market)})</span></div>
+              <div class="stock-sub">融資成數 {margin_ratio_pct}% · 追繳門檻 {maint_threshold_pct}% · 紅＝已破斷頭線 ｜ 橘＝再跌 8% 內觸發 ｜ 綠＝緩衝充足</div>
+            </div>
+            <div class="price-pill">
+              <div class="price-lbl">{html.escape(price_meta_label)}</div>
+              <div class="price-val">{current_price:,.1f} <span style="font-size:0.95rem;font-weight:500;color:#94a3b8;">元</span></div>
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # -----------------------------------------------------------------------------
+    # Section 1 (Primary): Stock-Level Actual Margin Maintenance & Call Trigger
+    # -----------------------------------------------------------------------------
+    st.subheader("🎯 個股真實融資維持率與全體斷頭線（排除外資與現股干擾）")
+
+    if stock_margin_stats:
+        m_pct = stock_margin_stats["est_maint_pct"]
+        m_drop = stock_margin_stats["drop_to_call_pct"]
+        m_call = stock_margin_stats["est_call_price"]
+        m_cost = stock_margin_stats["est_avg_cost"]
+        m_bal = stock_margin_stats["margin_balance"]
+        m_usage = stock_margin_stats["margin_usage_pct"]
+        m_days = len(stock_margin_stats["history_df"])
+
+        if m_pct < maint_threshold_pct:
+            m_border, m_tcls, m_badge_cls, m_badge_txt = "border-danger", "text-danger", "badge-danger", "🔴 已破 130%"
+        elif m_pct < maint_threshold_pct + 15:
+            m_border, m_tcls, m_badge_cls, m_badge_txt = "border-warn", "text-warn", "badge-warn", "🟠 接近警戒"
+        else:
+            m_border, m_tcls, m_badge_cls, m_badge_txt = "border-safe", "text-safe", "badge-safe", "🟢 安全水位"
+
+        d_border = "border-danger" if m_drop >= 0 else ("border-warn" if m_drop > -8 else "border-safe")
+        d_tcls = "text-danger" if m_drop >= 0 else ("text-warn" if m_drop > -8 else "text-safe")
+        d_headline = f"已跌破 {m_drop:.1f}%" if m_drop >= 0 else f"再跌 {abs(m_drop):.1f}%"
+
+        mkt_maint = fetch_market_margin_maintenance()
+        if mkt_maint:
+            mk_r = mkt_maint["ratio_pct"]
+            mk_border = "border-danger" if mk_r < 140 else ("border-warn" if mk_r < 155 else "border-safe")
+            mk_tcls = "text-danger" if mk_r < 140 else ("text-warn" if mk_r < 155 else "text-safe")
+            mk_badge_cls = "badge-danger" if mk_r < 140 else ("badge-warn" if mk_r < 155 else "badge-safe")
+            mk_badge_txt = "🔴 大盤警戒" if mk_r < 140 else ("🟠 偏低震盪" if mk_r < 155 else "🟢 大盤健康")
+            mkt_card_html = f"""
+              <div class="official-card {mk_border}">
+                <div class="o-label"><span>大盤整體融資維持率</span><span class="badge {mk_badge_cls}">{mk_badge_txt}</span></div>
+                <div class="o-val {mk_tcls}">{mk_r:.2f}%</div>
+                <div class="o-sub">{mkt_maint['date']} · 融資增減 {mkt_maint['change_yi']} 億</div>
+              </div>
+            """
+        else:
+            mkt_card_html = ""
+
+        st.markdown(
+            f"""
+            <div class="official-grid">
+              <div class="official-card {m_border}">
+                <div class="o-label"><span>個股整體融資維持率</span><span class="badge {m_badge_cls}">{m_badge_txt}</span></div>
+                <div class="o-val {m_tcls}">{m_pct:.1f}%</div>
+                <div class="o-sub">融資平均成本約 {m_cost:,.1f} 元</div>
+              </div>
+              <div class="official-card {d_border}">
+                <div class="o-label"><span>全體融資 {maint_threshold_pct}% 斷頭線</span><span>近 {m_days} 日滾動</span></div>
+                <div class="o-val {d_tcls}">{d_headline}</div>
+                <div class="o-sub">整體斷頭價約 <strong>{m_call:,.1f} 元</strong></div>
+              </div>
+              <div class="official-card">
+                <div class="o-label"><span>個股最新融資餘額</span><span>{stock_margin_stats['latest_date'].strftime('%Y/%m/%d')}</span></div>
+                <div class="o-val text-sky">{m_bal:,} <span style="font-size:0.95rem;color:#94a3b8;">張</span></div>
+                <div class="o-sub">融資使用率：{m_usage:.2f}%</div>
+              </div>
+              {mkt_card_html}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    else:
+        st.warning("目前無法抓取該股的融資買賣歷史明細（可能無信用交易資格或雲端連線受限）。")
+
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # -----------------------------------------------------------------------------
+    # Section 2 (Secondary): 3-Method Broker Branch Reference Cards
+    # -----------------------------------------------------------------------------
+    st.subheader("🏦 輔助參考：主力買超分點推估斷頭防線")
+
+    if branch_error_msg or not methods_calc:
+        st.error(branch_error_msg or "目前查無真實分點資料，請稍後重試或改用本機網路執行 `streamlit run app.py`。")
+    else:
+        st.caption("提醒：分點買賣超包含現股與法人部位，僅供輔助觀察主力成本壓力帶；實際融資斷頭水位請以上方「個股真實融資維持率」為主。")
+        cols = st.columns(len(methods_calc))
+        for col, (label, (_, summary, rng_str)) in zip(cols, methods_calc.items()):
+            with col:
+                st.markdown(render_risk_card(label, rng_str, summary), unsafe_allow_html=True)
+
+        st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+
+        st.subheader("📉 下跌斷頭水位圖與分點明細")
+        tabs = st.tabs(list(methods_calc.keys()))
+        for tab, (label, (calc_df, summary, rng_str)) in zip(tabs, methods_calc.items()):
+            with tab:
+                if calc_df.empty or not summary or summary["wall_df"].empty:
+                    st.info("此區間查無淨買超分點資料。")
+                    continue
+
+                wall_df = summary["wall_df"]
+                st.caption(f"{label}（{rng_str}）— 各價位斷頭賣壓張數（由高價往下排列）")
+                fig = px.bar(
+                    wall_df,
+                    x="潛在斷頭張數",
+                    y="價位區間",
+                    orientation="h",
+                    color="風險等級",
+                    text="潛在斷頭張數",
+                    color_discrete_map={
+                        "已觸發斷頭": "#f43f5e",
+                        "高危警戒": "#f59e0b",
+                        "安全緩衝": "#10b981",
+                    },
+                )
+                fig.update_traces(texttemplate="%{text:,} 張", textposition="outside", cliponaxis=False)
+                fig.update_layout(
+                    height=320,
+                    margin=dict(l=6, r=58, t=38, b=10),
+                    dragmode=False,
+                    legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
+                    xaxis=dict(fixedrange=True, title="潛在斷頭賣壓 (張)"),
+                    yaxis=dict(fixedrange=True, title=""),
+                )
+                st.plotly_chart(fig, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+
+                st.dataframe(calc_df, use_container_width=True, hide_index=True)
+
+        if len(methods_calc) > 1:
+            with st.expander("📋 展開：各分點三種基準斷頭價並排對照表", expanded=False):
+                merged_df: Optional[pd.DataFrame] = None
+                for label, (calc_df, _, _) in methods_calc.items():
+                    if calc_df.empty:
+                        continue
+                    sub = calc_df[["分點名稱", "淨買超(張)", "斷頭價位(元)", "距斷頭跌幅(%)"]].rename(
+                        columns={
+                            "淨買超(張)": f"{label}_買超(張)",
+                            "斷頭價位(元)": f"{label}_斷頭價",
+                            "距斷頭跌幅(%)": f"{label}_距斷頭%",
+                        }
+                    )
+                    merged_df = sub if merged_df is None else pd.merge(merged_df, sub, on="分點名稱", how="outer")
+
+                if merged_df is not None and not merged_df.empty:
+                    first_price_col = [c for c in merged_df.columns if c.endswith("_斷頭價")][0]
+                    merged_df = merged_df.sort_values(by=first_price_col, ascending=False).reset_index(drop=True)
+                    st.dataframe(merged_df, use_container_width=True, hide_index=True)
+
+    if stock_margin_stats is not None:
+        with st.expander("📈 展開：個股近期融資維持率走勢（120 日滾動）", expanded=False):
+            hist_df = stock_margin_stats["history_df"]
+            fig_m = px.line(
+                hist_df,
+                x="日期",
+                y="推估融資維持率(%)",
+                markers=True,
+                labels={"日期": "交易日", "推估融資維持率(%)": "推估維持率 (%)"},
+            )
+            fig_m.add_hline(y=maint_threshold_pct, line_dash="dash", line_color="#f43f5e", annotation_text=f"{maint_threshold_pct}% 追繳線")
+            fig_m.update_layout(
+                height=260,
+                margin=dict(l=10, r=10, t=25, b=10),
+                dragmode=False,
+                xaxis=dict(fixedrange=True),
+                yaxis=dict(fixedrange=True),
+            )
+            st.plotly_chart(fig_m, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+
+
+# -----------------------------------------------------------------------------
+# Top-Level App Navigation (Integrated Margin Call Radar + NSF Tracker)
+# -----------------------------------------------------------------------------
+catalog = load_all_tw_stocks()
+finmind_token = st.sidebar.text_input(
+    "🔑 FinMind API Token（選填，國安基金雲端備援）",
+    type="password",
+    value="",
+)
+
+main_tab_margin, main_tab_nsf = st.tabs(["📡 融資維持率與斷頭雷達", "🛡️ 國安基金追蹤"])
+
+with main_tab_margin:
+    render_margin_radar_tab(catalog)
+
+with main_tab_nsf:
+    render_nsf_tracker_tab(catalog, finmind_token)
