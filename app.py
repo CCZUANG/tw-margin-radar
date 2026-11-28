@@ -1275,14 +1275,43 @@ def _split_stock_code_name(raw: str) -> Tuple[str, str]:
     return "", s
 
 
-def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[str]]:
+def _extract_zgb_stock_cell(td) -> Tuple[str, str]:
+    """
+    Extract (stock_code, stock_name) from a MoneyDJ zgb0.djhtm first <td> cell.
+    Handles BOTH:
+      1. Classic JS cells wrapped in <script><!-- GenLink2stk('AS2330','台積電'); //--></script>
+      2. Plain <a> or text cells such as '00406A主動中信台灣收益'
+    """
+    raw_html = str(td)
+    m_js = re.search(
+        r"GenLink2stk\s*\(\s*['\"](?:AS)?([0-9A-Za-z]{4,6})['\"]\s*,\s*['\"]([^'\"]+)['\"]\s*\)",
+        raw_html,
+    )
+    if m_js:
+        return m_js.group(1).strip(), m_js.group(2).strip()
+
+    txt = td.get_text(" ", strip=True)
+    if txt:
+        return _split_stock_code_name(txt)
+    return "", ""
+
+
+def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[str], str]:
     """
     Parse MoneyDJ / Fubon zgb0.djhtm broker buy/sell ranking page.
-    Returns (buy_rows, sell_rows, detected_date_str).
-    Each row: {股號, 名稱, 買進, 賣出, 差額}
+    Returns (buy_rows, sell_rows, detected_date_str, detected_unit).
+    detected_unit is 'amount_k' (買進金額, 千元) or 'lots' (買進張數, 張).
     """
     soup = BeautifulSoup(html_text, "lxml")
     page_text = soup.get_text(" ", strip=True)
+
+    # Detect actual unit directly from table header text (never guess blindly)
+    detected_unit = "amount_k"
+    if "買進張數" in page_text or "賣出張數" in page_text:
+        detected_unit = "lots"
+    elif "買進金額" in page_text or "賣出金額" in page_text:
+        detected_unit = "amount_k"
+
     date_str: Optional[str] = None
     m_dt = re.search(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2})\s*[~～-]\s*(\d{4}[/-]\d{1,2}[/-]\d{1,2})", page_text)
     if m_dt:
@@ -1291,23 +1320,26 @@ def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[s
         m_single = re.search(r"(\d{4}[/-]\d{1,2}[/-]\d{1,2})", page_text)
         if m_single:
             date_str = m_single.group(1)
+        else:
+            m_roc = re.search(r"(\d{3}/\d{1,2}/\d{1,2})", page_text)
+            if m_roc:
+                rd = _roc_to_date(m_roc.group(1))
+                if rd:
+                    date_str = rd.strftime("%Y/%m/%d")
 
     buy_rows: List[dict] = []
     sell_rows: List[dict] = []
 
-    def _try_parse_4cols(cells: List[str]) -> Optional[dict]:
-        if len(cells) < 4:
+    def _try_parse_4tds(td_list: list) -> Optional[dict]:
+        if len(td_list) < 4:
             return None
-        name_cell = cells[0].strip()
-        if not name_cell or any(h in name_cell for h in ("券商名稱", "股票名稱", "買超", "賣超", "合計", "總計")):
+        code, name = _extract_zgb_stock_cell(td_list[0])
+        if not name or any(h in name for h in ("券商名稱", "股票名稱", "買超", "賣超", "合計", "總計")):
             return None
-        b_val = _parse_float(cells[1])
-        s_val = _parse_float(cells[2])
-        n_val = _parse_float(cells[3])
+        b_val = _parse_float(td_list[1].get_text(strip=True))
+        s_val = _parse_float(td_list[2].get_text(strip=True))
+        n_val = _parse_float(td_list[3].get_text(strip=True))
         if b_val is None or s_val is None or n_val is None:
-            return None
-        code, name = _split_stock_code_name(name_cell)
-        if not name:
             return None
         return {
             "股號": code,
@@ -1317,29 +1349,25 @@ def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[s
             "差額": n_val,
         }
 
-    # zgb0.djhtm renders two side-by-side 4-column tables (left: 買超, right: 賣超)
-    # or a combined 8-column table depending on the mirror host.
     for tr in soup.find_all("tr"):
-        # Skip outer wrapper rows that contain nested tables
         if tr.find("table") is not None:
             continue
-        tds = [td.get_text(strip=True) for td in tr.find_all("td")]
-        if len(tds) == 8:
-            left = _try_parse_4cols(tds[:4])
-            right = _try_parse_4cols(tds[4:8])
+        td_tags = tr.find_all("td")
+        if len(td_tags) == 8:
+            left = _try_parse_4tds(td_tags[:4])
+            right = _try_parse_4tds(td_tags[4:8])
             if left and left["差額"] > 0:
                 buy_rows.append(left)
             if right and right["差額"] < 0:
                 sell_rows.append(right)
-        elif len(tds) == 4:
-            rec = _try_parse_4cols(tds)
+        elif len(td_tags) == 4:
+            rec = _try_parse_4tds(td_tags)
             if rec:
                 if rec["差額"] > 0:
                     buy_rows.append(rec)
                 elif rec["差額"] < 0:
                     sell_rows.append(rec)
 
-    # Deduplicate by (股號, 名稱)
     def _dedup(items: List[dict]) -> List[dict]:
         seen = set()
         out = []
@@ -1350,19 +1378,21 @@ def _parse_zgb0_html(html_text: str) -> Tuple[List[dict], List[dict], Optional[s
                 out.append(it)
         return out
 
-    return _dedup(buy_rows), _dedup(sell_rows), date_str
+    return _dedup(buy_rows), _dedup(sell_rows), date_str, detected_unit
 
 
 @st.cache_data(ttl=600)
 def fetch_broker_zgb_ranking(
     broker_code: str,
-    mode: str = "E",
+    mode: str = "B",
     start_dt: Optional[date] = None,
     end_dt: Optional[date] = None,
 ) -> dict:
     """
     Fetch buy/sell ranking for a specific broker branch (e.g., 1040 臺銀總公司).
-    mode='E' -> 金額 (千元), mode='B' -> 張數 (張).
+    On MoneyDJ zgb0.djhtm:
+      c=B -> 金額排行 (買進金額, 千元)
+      c=E -> 張數排行 (買進張數, 張)
     Tries multiple public MoneyDJ/Fubon mirrors automatically.
     """
     params = f"a={broker_code}&b={broker_code}&c={mode}"
@@ -1370,6 +1400,8 @@ def fetch_broker_zgb_ranking(
         e_str = f"{start_dt.year}-{start_dt.month}-{start_dt.day}"
         f_str = f"{end_dt.year}-{end_dt.month}-{end_dt.day}"
         params += f"&e={e_str}&f={f_str}"
+    else:
+        params += "&d=1"
 
     last_err = "連線失敗"
     for host in DJ_ZGB_HOSTS:
@@ -1380,11 +1412,12 @@ def fetch_broker_zgb_ranking(
                 last_err = f"HTTP {resp.status_code}"
                 continue
             resp.encoding = resp.apparent_encoding or "big5"
-            buy_rows, sell_rows, dt_str = _parse_zgb0_html(resp.text)
+            buy_rows, sell_rows, dt_str, detected_unit = _parse_zgb0_html(resp.text)
             if buy_rows or sell_rows:
                 return {
                     "ok": True,
                     "host": host,
+                    "unit": detected_unit,
                     "date_str": dt_str or (f"{start_dt} ~ {end_dt}" if start_dt and end_dt else "最新交易日"),
                     "buy_df": pd.DataFrame(buy_rows),
                     "sell_df": pd.DataFrame(sell_rows),
@@ -1396,6 +1429,7 @@ def fetch_broker_zgb_ranking(
 
     return {
         "ok": False,
+        "unit": "amount_k" if mode == "B" else "lots",
         "error": f"無法取得分點 {broker_code} 資料（{last_err}）",
         "buy_df": pd.DataFrame(),
         "sell_df": pd.DataFrame(),
@@ -1421,7 +1455,6 @@ def fetch_twse_latest_foreign_net() -> Tuple[Dict[str, int], Optional[str]]:
             if resp.get("stat") != "OK" or not resp.get("data"):
                 continue
             fields = resp.get("fields", [])
-            # Find 外陸資買賣超股數(不含外資自營商) column index
             f_idx = 4
             for i, f in enumerate(fields):
                 if "外陸資買賣超股數" in f:
@@ -1464,7 +1497,7 @@ def fetch_finmind_gov_bank(token: str, start_date: str) -> pd.DataFrame:
 
 def enrich_nsf_buy_df(
     df: pd.DataFrame,
-    mode: str,
+    is_amount_mode: bool,
     foreign_net_map: Dict[str, int],
 ) -> pd.DataFrame:
     """Compute one-sided buying purity (%), NTD billion/lots formatting, and foreign-selling counter-trade signal."""
@@ -1475,7 +1508,7 @@ def enrich_nsf_buy_df(
     total_vol = (out["買進"] + out["賣出"]).replace(0, pd.NA)
     out["單邊純度(%)"] = ((out["買進"] / total_vol) * 100.0).fillna(0.0).round(1)
 
-    if mode == "E":
+    if is_amount_mode:
         # MoneyDJ amount unit is 千元 (NTD thousands) -> / 100,000 = 億元
         out["買進(億)"] = (out["買進"] / 100000.0).round(2)
         out["賣出(億)"] = (out["賣出"] / 100000.0).round(2)
@@ -1500,7 +1533,7 @@ def enrich_nsf_buy_df(
         return "🔵 一般進出"
 
     out["護盤訊號"] = out.apply(_classify_signal, axis=1)
-    sort_col = "淨買超(億)" if mode == "E" else "淨買超(張)"
+    sort_col = "淨買超(億)" if is_amount_mode else "淨買超(張)"
     out = out.sort_values(by=sort_col, ascending=False).reset_index(drop=True)
     return out
 
@@ -1540,7 +1573,8 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
             key="nsf_broker_scope",
         )
 
-    mode = "E" if rank_mode_label.startswith("金額") else "B"
+    is_amount_mode = rank_mode_label.startswith("金額")
+    mode = "B" if is_amount_mode else "E"
     start_dt: Optional[date] = None
     end_dt: Optional[date] = None
     if query_scope == "護盤波段累計":
@@ -1603,12 +1637,12 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
             "建議於本機執行 `streamlit run app.py`，或在左側側邊欄填入 FinMind API Token 啟用備援。"
         )
     else:
-        buy_df = enrich_nsf_buy_df(pd.DataFrame(list(agg_buy.values())), mode=mode, foreign_net_map=foreign_net_map)
+        buy_df = enrich_nsf_buy_df(pd.DataFrame(list(agg_buy.values())), is_amount_mode=is_amount_mode, foreign_net_map=foreign_net_map)
         sell_df = pd.DataFrame(list(agg_sell.values()))
 
         # Top KPI Summary Cards
-        unit_lbl = "億元" if mode == "E" else "張"
-        val_col = "淨買超(億)" if mode == "E" else "淨買超(張)"
+        unit_lbl = "億元" if is_amount_mode else "張"
+        val_col = "淨買超(億)" if is_amount_mode else "淨買超(張)"
         total_top_buy = float(buy_df[val_col].sum()) if not buy_df.empty else 0.0
         high_pure_df = buy_df[buy_df["單邊純度(%)"] >= 85.0] if not buy_df.empty else pd.DataFrame()
         high_pure_cnt = len(high_pure_df)
@@ -1617,7 +1651,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
         tsmc_row = buy_df[buy_df["股號"] == "2330"] if not buy_df.empty else pd.DataFrame()
         if not tsmc_row.empty:
             t0 = tsmc_row.iloc[0]
-            tsmc_val_str = f"{t0[val_col]:,.2f} 億" if mode == "E" else f"{int(t0[val_col]):,} 張"
+            tsmc_val_str = f"{t0[val_col]:,.2f} 億" if is_amount_mode else f"{int(t0[val_col]):,} 張"
             tsmc_sub_str = f"單邊買進純度 <strong>{t0['單邊純度(%)']:.1f}%</strong>"
             tsmc_border = "border-danger" if t0["單邊純度(%)"] >= 90 else "border-warn"
             tsmc_tcls = "text-danger" if t0["單邊純度(%)"] >= 90 else "text-warn"
@@ -1637,7 +1671,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
             if not buy_df.empty
             else 0
         )
-        total_top_str = f"{total_top_buy:,.2f}" if mode == "E" else f"{total_top_buy:,.0f}"
+        total_top_str = f"{total_top_buy:,.2f}" if is_amount_mode else f"{total_top_buy:,.0f}"
 
         st.markdown(
             f"""
@@ -1688,7 +1722,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
                     "<75% 一般進出": "#38bdf8",
                 },
             )
-            txt_fmt = "%{text:,.2f} 億" if mode == "E" else "%{text:,} 張"
+            txt_fmt = "%{text:,.2f} 億" if is_amount_mode else "%{text:,} 張"
             fig_nsf.update_traces(texttemplate=txt_fmt, textposition="outside", cliponaxis=False)
             fig_nsf.update_layout(
                 height=420,
@@ -1710,7 +1744,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
         if not sell_df.empty:
             with st.expander(f"📤 展開：同期官股賣超排行（共 {len(sell_df)} 檔，觀察是否逢高調節）", expanded=False):
                 s_show = sell_df.copy()
-                if mode == "E":
+                if is_amount_mode:
                     s_show["淨賣超(億)"] = (s_show["差額"] / 100000.0).round(2)
                     s_show = s_show.sort_values(by="淨賣超(億)", ascending=True)
                     st.dataframe(s_show[["股號", "名稱", "淨賣超(億)"]], use_container_width=True, hide_index=True)
@@ -1727,7 +1761,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
         bank_rows = []
         with st.spinner("正在逐家掃描八大官股總公司分點（金額口徑）..."):
             for b in PUBLIC_BANK_BROKERS:
-                res = fetch_broker_zgb_ranking(b["code"], mode="E", start_dt=start_dt, end_dt=end_dt)
+                res = fetch_broker_zgb_ranking(b["code"], mode="B", start_dt=start_dt, end_dt=end_dt)
                 if not res["ok"]:
                     continue
                 b_sum = float(res["buy_df"]["差額"].sum()) / 100000.0 if not res["buy_df"].empty else 0.0
