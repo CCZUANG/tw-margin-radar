@@ -548,6 +548,7 @@ def compute_stock_margin_maintenance(
     current_price: float,
     margin_ratio_pct: float,
     maint_threshold_pct: float,
+    exit_mode: str = "pro_rata",
 ) -> Optional[dict]:
     """
     High-accuracy stock margin maintenance & true margin-lot call wall model:
@@ -588,15 +589,35 @@ def compute_stock_margin_maintenance(
         end_bal = float(row["融資餘額"])
         dt = row["日期"]
 
-        # FIFO deduct margin sell + cash repayment from oldest cohorts first
-        rem_out = m_out
-        while rem_out > 1e-6 and cohorts:
-            if float(cohorts[0][0]) <= rem_out + 1e-6:
-                rem_out -= float(cohorts[0][0])
-                cohorts.pop(0)
-            else:
-                cohorts[0][0] = float(cohorts[0][0]) - rem_out
-                rem_out = 0.0
+        # Deduct margin sell + cash repayment according to selected exit assumption
+        if m_out > 1e-6 and cohorts:
+            if exit_mode == "pro_rata":
+                cur_tot = sum(float(c[0]) for c in cohorts)
+                if cur_tot <= m_out + 1e-6:
+                    cohorts = []
+                else:
+                    keep_ratio = (cur_tot - m_out) / cur_tot
+                    for c in cohorts:
+                        c[0] = float(c[0]) * keep_ratio
+            elif exit_mode == "high_cost_first":
+                cohorts.sort(key=lambda c: float(c[1]), reverse=True)
+                rem_out = m_out
+                while rem_out > 1e-6 and cohorts:
+                    if float(cohorts[0][0]) <= rem_out + 1e-6:
+                        rem_out -= float(cohorts[0][0])
+                        cohorts.pop(0)
+                    else:
+                        cohorts[0][0] = float(cohorts[0][0]) - rem_out
+                        rem_out = 0.0
+            else:  # fifo
+                rem_out = m_out
+                while rem_out > 1e-6 and cohorts:
+                    if float(cohorts[0][0]) <= rem_out + 1e-6:
+                        rem_out -= float(cohorts[0][0])
+                        cohorts.pop(0)
+                    else:
+                        cohorts[0][0] = float(cohorts[0][0]) - rem_out
+                        rem_out = 0.0
 
         # Append today's real margin buy cohort at official daily VWAP
         if m_buy > 0:
@@ -2214,9 +2235,6 @@ def render_margin_radar_tab(catalog: List[dict]) -> None:
 
     if data_source.startswith("即時抓取"):
         margin_hist_df = fetch_margin_history(stock_id, trading_days=180)
-        stock_margin_stats = compute_stock_margin_maintenance(
-            margin_hist_df, official_price_df, current_price, margin_ratio_pct, maint_threshold_pct
-        )
 
         tp = detect_turning_points(margin_hist_df)
         end_dt = tp["latest_date"]
@@ -2273,6 +2291,21 @@ def render_margin_radar_tab(catalog: List[dict]) -> None:
     # Section 1 (Primary): Stock-Level Actual Margin Maintenance & Call Trigger
     # -----------------------------------------------------------------------------
     st.subheader("🎯 個股真實融資維持率與全體斷頭線（排除外資與現股干擾）")
+    exit_mode_label = st.radio(
+        "已出場融資沖銷假設",
+        ["比例沖銷（常態推薦）", "FIFO 先進先出（保守上限）", "高檔先出（樂觀下限）"],
+        horizontal=True,
+        key="margin_exit_mode",
+    )
+    exit_mode_key = (
+        "pro_rata"
+        if exit_mode_label.startswith("比例")
+        else ("fifo" if exit_mode_label.startswith("FIFO") else "high_cost_first")
+    )
+    if not margin_hist_df.empty:
+        stock_margin_stats = compute_stock_margin_maintenance(
+            margin_hist_df, official_price_df, current_price, margin_ratio_pct, maint_threshold_pct, exit_mode=exit_mode_key
+        )
 
     if stock_margin_stats:
         m_pct = stock_margin_stats["est_maint_pct"]
@@ -2358,7 +2391,7 @@ def render_margin_radar_tab(catalog: List[dict]) -> None:
         f_head = f"已破線 {f_drop:.1f}%" if f_drop >= 0 else f"再跌 {abs(f_drop):.1f}%"
         p_head = f"已觸發（破線 {p_drop:.1f}%）" if p_drop >= 0 else f"再跌 {abs(p_drop):.1f}%"
 
-        st.subheader("🧱 純融資分批斷頭水位牆（FIFO × 官方每日成交均價 VWAP）")
+        st.subheader(f"🧱 純融資分批斷頭水位牆（{exit_mode_label.split('（')[0]} × 官方 VWAP）")
         st.caption(
             f"完全排除現股、外資與投信雜訊：依近 {len(stock_margin_stats['history_df'])} 個交易日真實融資買賣與現償滾動推估剩餘融資分批成本，"
             "對齊每日官方融資餘額。"
