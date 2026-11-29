@@ -232,6 +232,19 @@ def _roc_to_date(roc_str: str) -> Optional[date]:
         return None
 
 
+
+def _decode_moneydj_bytes(raw: bytes) -> str:
+    """Decode MoneyDJ/Fubon DJ HTML bytes cleanly (CP950/Big5 first, UTF-8 fallback, never Latin-1)."""
+    for enc in ("cp950", "big5", "utf-8"):
+        try:
+            decoded = raw.decode(enc)
+            if any(k in decoded for k in ("買超", "賣超", "券商", "買進", "賣出", "融資", "日期")):
+                return decoded
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("cp950", errors="replace")
+
+
 @st.cache_data(ttl=1800)
 def load_all_tw_stocks() -> List[dict]:
     """Load real TWSE (上市) and TPEx (上櫃) stock codes and names."""
@@ -322,11 +335,11 @@ def fetch_yahoo_latest_price(stock_id: str, market: str) -> Tuple[Optional[float
 
 
 @st.cache_data(ttl=1800)
-def fetch_official_daily_closes(stock_id: str, market: str) -> pd.DataFrame:
-    """Fetch recent 6 months (~120+ trading days) of official daily closing prices."""
+def fetch_official_daily_closes(stock_id: str, market: str, months: int = 9) -> pd.DataFrame:
+    """Fetch recent ~9 months (~180+ trading days) of official daily closing prices and VWAP (成交均價)."""
     rows = []
     now = datetime.now()
-    for m_offset in range(6):
+    for m_offset in range(months):
         target = (now.replace(day=1) - timedelta(days=m_offset * 28)).replace(day=1)
         try:
             if market == "上市":
@@ -337,9 +350,18 @@ def fetch_official_daily_closes(stock_id: str, market: str) -> pd.DataFrame:
                 resp = requests.get(url, headers=HEADERS, timeout=10).json()
                 for r in resp.get("data", []):
                     dt = _roc_to_date(r[0])
+                    vol = _parse_float(r[1])
+                    val = _parse_float(r[2])
+                    high_p = _parse_float(r[4])
+                    low_p = _parse_float(r[5])
                     close_p = _parse_float(r[6])
-                    if dt and close_p:
-                        rows.append({"日期": dt, "收盤價": close_p})
+                    if dt and close_p and close_p > 0:
+                        vwap = (val / vol) if (vol and vol > 0 and val and val > 0) else close_p
+                        lo = min(low_p or close_p, close_p) * 0.95
+                        hi = max(high_p or close_p, close_p) * 1.05
+                        if not (lo <= vwap <= hi):
+                            vwap = close_p
+                        rows.append({"日期": dt, "收盤價": close_p, "成交均價": round(vwap, 2)})
             else:
                 url = (
                     f"https://www.tpex.org.tw/www/zh-tw/afterTrading/tradingStock"
@@ -349,9 +371,18 @@ def fetch_official_daily_closes(stock_id: str, market: str) -> pd.DataFrame:
                 for table in resp.get("tables", []):
                     for r in table.get("data", []):
                         dt = _roc_to_date(r[0])
+                        vol_k = _parse_float(r[1])
+                        val_k = _parse_float(r[2])
+                        high_p = _parse_float(r[4])
+                        low_p = _parse_float(r[5])
                         close_p = _parse_float(r[6])
-                        if dt and close_p:
-                            rows.append({"日期": dt, "收盤價": close_p})
+                        if dt and close_p and close_p > 0:
+                            vwap = (val_k / vol_k) if (vol_k and vol_k > 0 and val_k and val_k > 0) else close_p
+                            lo = min(low_p or close_p, close_p) * 0.95
+                            hi = max(high_p or close_p, close_p) * 1.05
+                            if not (lo <= vwap <= hi):
+                                vwap = close_p
+                            rows.append({"日期": dt, "收盤價": close_p, "成交均價": round(vwap, 2)})
         except Exception:
             continue
 
@@ -497,8 +528,7 @@ def fetch_margin_history(stock_id: str, trading_days: int = 120) -> pd.DataFrame
             resp = requests.get(url, headers=HEADERS, timeout=12)
             if resp.status_code != 200:
                 continue
-            resp.encoding = resp.apparent_encoding or "big5"
-            parsed = _parse_margin_table(resp.text)
+            parsed = _parse_margin_table(_decode_moneydj_bytes(resp.content))
             if len(parsed) > len(best_rows):
                 best_rows = parsed
             if len(best_rows) >= 60:
@@ -519,44 +549,169 @@ def compute_stock_margin_maintenance(
     margin_ratio_pct: float,
     maint_threshold_pct: float,
 ) -> Optional[dict]:
+    """
+    High-accuracy stock margin maintenance & true margin-lot call wall model:
+    - Uses official daily VWAP (成交金額 / 成交股數) instead of bare closing price.
+    - Tracks remaining open margin lots via FIFO cohort accounting reconciled daily
+      against the official margin balance (融資餘額), completely excluding cash/foreign/institutional flows.
+    """
     if margin_df.empty or current_price <= 0:
         return None
 
     df = margin_df.copy()
     if not price_df.empty:
-        df = pd.merge(df, price_df, on="日期", how="left")
+        merge_cols = [c for c in ("日期", "收盤價", "成交均價") if c in price_df.columns]
+        df = pd.merge(df, price_df[merge_cols], on="日期", how="left")
         df["收盤價"] = df["收盤價"].ffill().bfill().fillna(current_price)
+        if "成交均價" in df.columns:
+            df["成交均價"] = df["成交均價"].ffill().bfill().fillna(df["收盤價"])
+        else:
+            df["成交均價"] = df["收盤價"]
     else:
         df["收盤價"] = current_price
+        df["成交均價"] = current_price
 
-    avg_cost = float(df["收盤價"].iloc[0])
-    bal = float(df["融資餘額"].iloc[0])
     ratio = margin_ratio_pct / 100.0
     threshold = maint_threshold_pct / 100.0
 
+    # FIFO cohort tracking: list of [remaining_lots, unit_cost, entry_date]
+    init_bal = float(df["融資餘額"].iloc[0])
+    init_cost = float(df["成交均價"].iloc[0])
+    cohorts: List[List[object]] = [[init_bal, init_cost, df["日期"].iloc[0]]] if init_bal > 0 else []
+
     maint_series = []
     for _, row in df.iterrows():
-        p = float(row["收盤價"])
+        vwap = float(row["成交均價"])
+        close_p = float(row["收盤價"])
         m_buy = float(row["融資買進"])
         m_out = float(row["融資賣出"] + row["現償"])
         end_bal = float(row["融資餘額"])
+        dt = row["日期"]
 
-        rem_bal = max(0.0, bal - m_out)
-        new_total = rem_bal + m_buy
-        if new_total > 0:
-            avg_cost = (rem_bal * avg_cost + m_buy * p) / new_total
-        bal = end_bal if end_bal > 0 else new_total
+        # FIFO deduct margin sell + cash repayment from oldest cohorts first
+        rem_out = m_out
+        while rem_out > 1e-6 and cohorts:
+            if float(cohorts[0][0]) <= rem_out + 1e-6:
+                rem_out -= float(cohorts[0][0])
+                cohorts.pop(0)
+            else:
+                cohorts[0][0] = float(cohorts[0][0]) - rem_out
+                rem_out = 0.0
 
-        day_maint = (p / (avg_cost * ratio)) * 100.0 if (avg_cost > 0 and ratio > 0) else 0.0
+        # Append today's real margin buy cohort at official daily VWAP
+        if m_buy > 0:
+            cohorts.append([m_buy, vwap, dt])
+
+        # Reconcile total cohort lots to exact official end-of-day margin balance
+        cur_sum = sum(float(c[0]) for c in cohorts)
+        if end_bal > 0 and cur_sum > 0:
+            scale = end_bal / cur_sum
+            for c in cohorts:
+                c[0] = float(c[0]) * scale
+        elif end_bal <= 0:
+            cohorts = []
+
+        # Compute weighted average cost across all remaining real margin cohorts
+        tot_lots = sum(float(c[0]) for c in cohorts)
+        if tot_lots > 0:
+            avg_cost = sum(float(c[0]) * float(c[1]) for c in cohorts) / tot_lots
+        else:
+            avg_cost = vwap
+
+        day_maint = (close_p / (avg_cost * ratio)) * 100.0 if (avg_cost > 0 and ratio > 0) else 0.0
         maint_series.append(round(day_maint, 1))
 
     df["推估融資維持率(%)"] = maint_series
     latest_row = df.iloc[-1]
     latest_bal = int(latest_row["融資餘額"])
     latest_usage = float(latest_row["使用率(%)"])
+
+    tot_lots = sum(float(c[0]) for c in cohorts)
+    avg_cost = (
+        sum(float(c[0]) * float(c[1]) for c in cohorts) / tot_lots
+        if tot_lots > 0
+        else float(latest_row["成交均價"])
+    )
     latest_maint = (current_price / (avg_cost * ratio)) * 100.0 if (avg_cost > 0 and ratio > 0) else 0.0
     call_price = avg_cost * ratio * threshold
     drop_to_call_pct = ((call_price - current_price) / current_price) * 100.0
+
+    # Build true remaining margin-lot call price distribution (pure margin, zero cash/foreign noise)
+    cohort_rows = []
+    for c_lots, c_cost, c_dt in cohorts:
+        lots_f = float(c_lots)
+        cost_f = float(c_cost)
+        if lots_f < 0.5:
+            continue
+        c_call = cost_f * ratio * threshold
+        c_maint = (current_price / (cost_f * ratio)) * 100.0 if (cost_f > 0 and ratio > 0) else 0.0
+        cohort_rows.append(
+            {
+                "進場日": c_dt,
+                "剩餘融資(張)": lots_f,
+                "買進均價(VWAP)": round(cost_f, 2),
+                "斷頭價位(元)": round(c_call, 2),
+                "推估維持率(%)": round(c_maint, 1),
+            }
+        )
+
+    cohort_df = pd.DataFrame(cohort_rows)
+    underwater_lots = 0
+    underwater_pct = 0.0
+    first_call_price = call_price
+    first_drop_pct = drop_to_call_pct
+    peak_label = f"{call_price:,.1f} 元"
+    peak_drop_pct = drop_to_call_pct
+    peak_lots = latest_bal
+    true_wall_df = pd.DataFrame()
+
+    if not cohort_df.empty:
+        uw_mask = cohort_df["推估維持率(%)"] < maint_threshold_pct
+        underwater_lots = int(round(cohort_df.loc[uw_mask, "剩餘融資(張)"].sum()))
+        underwater_pct = round((underwater_lots / max(1.0, cohort_df["剩餘融資(張)"].sum())) * 100.0, 1)
+
+        first_call_price = float(cohort_df["斷頭價位(元)"].max())
+        first_drop_pct = ((first_call_price - current_price) / current_price) * 100.0
+
+        min_c = float(cohort_df["斷頭價位(元)"].min())
+        max_c = float(cohort_df["斷頭價位(元)"].max())
+        if max_c - min_c < 0.5:
+            peak_lots = int(round(cohort_df["剩餘融資(張)"].sum()))
+            peak_label = f"{min_c:,.1f} 元"
+            peak_drop_pct = ((min_c - current_price) / current_price) * 100.0
+            lvl = "已破斷頭線" if peak_drop_pct >= 0 else ("高危警戒" if peak_drop_pct > -8 else "安全緩衝")
+            true_wall_df = pd.DataFrame(
+                [{"價位區間": peak_label, "中心價": min_c, "剩餘融資張數": peak_lots, "風險等級": lvl}]
+            )
+        else:
+            bins = pd.cut(cohort_df["斷頭價位(元)"], bins=6)
+            grouped = cohort_df.groupby(bins, observed=False)["剩餘融資(張)"].sum().reset_index()
+            peak_idx = grouped["剩餘融資(張)"].idxmax()
+            peak_iv = grouped.loc[peak_idx, "斷頭價位(元)"]
+            peak_lots = int(round(grouped.loc[peak_idx, "剩餘融資(張)"]))
+            peak_label = f"{peak_iv.left:,.0f}~{peak_iv.right:,.0f} 元"
+            peak_drop_pct = ((float(peak_iv.right) - current_price) / current_price) * 100.0
+
+            w_rows = []
+            for _, gr in grouped.iterrows():
+                iv = gr["斷頭價位(元)"]
+                lots_i = int(round(gr["剩餘融資(張)"]))
+                if lots_i <= 0:
+                    continue
+                mid = (iv.left + iv.right) / 2.0
+                dp = ((float(iv.right) - current_price) / current_price) * 100.0
+                if dp >= 0:
+                    lvl = "已破斷頭線"
+                    tag = f"{iv.left:,.0f}~{iv.right:,.0f} 元 (已破線)"
+                elif dp > -8:
+                    lvl = "高危警戒"
+                    tag = f"{iv.left:,.0f}~{iv.right:,.0f} 元 (再跌 {abs(dp):.1f}%)"
+                else:
+                    lvl = "安全緩衝"
+                    tag = f"{iv.left:,.0f}~{iv.right:,.0f} 元 (再跌 {abs(dp):.1f}%)"
+                w_rows.append({"價位區間": tag, "中心價": mid, "剩餘融資張數": lots_i, "風險等級": lvl})
+            if w_rows:
+                true_wall_df = pd.DataFrame(w_rows).sort_values(by="中心價", ascending=True).reset_index(drop=True)
 
     return {
         "latest_date": latest_row["日期"],
@@ -566,6 +721,14 @@ def compute_stock_margin_maintenance(
         "est_maint_pct": round(latest_maint, 1),
         "est_call_price": round(call_price, 2),
         "drop_to_call_pct": round(drop_to_call_pct, 1),
+        "underwater_lots": underwater_lots,
+        "underwater_pct": underwater_pct,
+        "first_call_price": round(first_call_price, 2),
+        "first_drop_pct": round(first_drop_pct, 1),
+        "peak_label": peak_label,
+        "peak_drop_pct": round(peak_drop_pct, 1),
+        "peak_lots": peak_lots,
+        "true_wall_df": true_wall_df,
         "history_df": df,
     }
 
@@ -683,8 +846,7 @@ def fetch_fubon_dj_range_weighted(
         try:
             resp = requests.get(url, headers=HEADERS, timeout=10)
             if resp.status_code == 200:
-                resp.encoding = resp.apparent_encoding or "big5"
-                win_rows, parsed_cost = _parse_fubon_dj_page(resp.text)
+                win_rows, parsed_cost = _parse_fubon_dj_page(_decode_moneydj_bytes(resp.content))
                 if parsed_cost is not None and (min_ref * 0.85 <= parsed_cost <= max_ref * 1.15):
                     win_cost = parsed_cost
                 else:
@@ -725,8 +887,7 @@ def fetch_fubon_dj_range_weighted(
             resp = requests.get(fallback_url, headers=HEADERS, timeout=12)
             if resp.status_code != 200:
                 continue
-            resp.encoding = resp.apparent_encoding or "big5"
-            day_rows, parsed_cost = _parse_fubon_dj_page(resp.text)
+            day_rows, parsed_cost = _parse_fubon_dj_page(_decode_moneydj_bytes(resp.content))
             if day_rows:
                 day_cost = (
                     parsed_cost
@@ -1218,8 +1379,7 @@ def scan_top_sell_brokers_for_stocks(stock_codes: Tuple[str, ...]) -> pd.DataFra
             resp = requests.get(url, headers=HEADERS, timeout=10)
             if resp.status_code != 200:
                 continue
-            resp.encoding = resp.apparent_encoding or "big5"
-            soup = BeautifulSoup(resp.text, "lxml")
+            soup = BeautifulSoup(_decode_moneydj_bytes(resp.content), "lxml")
             for tr in soup.find_all("tr"):
                 tds = [td.get_text(strip=True) for td in tr.find_all("td")]
                 # Right half of table (columns 5..9) holds 賣超券商, 買進, 賣出, 賣超, 佔比
@@ -1411,8 +1571,8 @@ def fetch_broker_zgb_ranking(
             if resp.status_code != 200:
                 last_err = f"HTTP {resp.status_code}"
                 continue
-            resp.encoding = resp.apparent_encoding or "big5"
-            buy_rows, sell_rows, dt_str, detected_unit = _parse_zgb0_html(resp.text)
+            html_text = _decode_moneydj_bytes(resp.content)
+            buy_rows, sell_rows, dt_str, detected_unit = _parse_zgb0_html(html_text)
             if buy_rows or sell_rows:
                 return {
                     "ok": True,
@@ -1602,6 +1762,7 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
 
     with st.spinner("正在即時抓取官股分點進出與外資對作數據..."):
         foreign_net_map, foreign_date = fetch_twse_latest_foreign_net()
+        code_to_name = {c["code"]: c["name"] for c in catalog if c.get("code") and c.get("name")}
         agg_buy: Dict[Tuple[str, str], dict] = {}
         agg_sell: Dict[Tuple[str, str], dict] = {}
         ok_brokers: List[str] = []
@@ -1615,14 +1776,18 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
                 if detected_date == "--" and res["date_str"]:
                     detected_date = res["date_str"]
                 for _, r in res["buy_df"].iterrows():
-                    key = (str(r["股號"]), str(r["名稱"]))
+                    s_code = str(r["股號"]).strip()
+                    s_name = code_to_name.get(s_code, str(r["名稱"]).strip())
+                    key = (s_code, s_name)
                     if key not in agg_buy:
                         agg_buy[key] = {"股號": key[0], "名稱": key[1], "買進": 0.0, "賣出": 0.0, "差額": 0.0}
                     agg_buy[key]["買進"] += float(r["買進"])
                     agg_buy[key]["賣出"] += float(r["賣出"])
                     agg_buy[key]["差額"] += float(r["差額"])
                 for _, r in res["sell_df"].iterrows():
-                    key = (str(r["股號"]), str(r["名稱"]))
+                    s_code = str(r["股號"]).strip()
+                    s_name = code_to_name.get(s_code, str(r["名稱"]).strip())
+                    key = (s_code, s_name)
                     if key not in agg_sell:
                         agg_sell[key] = {"股號": key[0], "名稱": key[1], "買進": 0.0, "賣出": 0.0, "差額": 0.0}
                     agg_sell[key]["買進"] += float(r["買進"])
@@ -1730,13 +1895,13 @@ def render_nsf_tracker_tab(catalog: List[dict], finmind_token: str) -> None:
                 dragmode=False,
                 legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0, title=""),
                 xaxis=dict(fixedrange=True, title=f"淨買超 ({unit_lbl})"),
-                yaxis=dict(fixedrange=True, title=""),
+                yaxis=dict(fixedrange=True, title="", categoryorder="array", categoryarray=top15["標的"].tolist()),
             )
             st.plotly_chart(fig_nsf, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
 
             display_cols = (
                 ["股號", "名稱", "買進(億)", "賣出(億)", "淨買超(億)", "單邊純度(%)", "最新外資(張)", "護盤訊號"]
-                if mode == "E"
+                if is_amount_mode
                 else ["股號", "名稱", "買進(張)", "賣出(張)", "淨買超(張)", "單邊純度(%)", "最新外資(張)", "護盤訊號"]
             )
             st.dataframe(buy_df[display_cols], use_container_width=True, hide_index=True)
@@ -2048,7 +2213,7 @@ def render_margin_radar_tab(catalog: List[dict]) -> None:
         return
 
     if data_source.startswith("即時抓取"):
-        margin_hist_df = fetch_margin_history(stock_id, trading_days=120)
+        margin_hist_df = fetch_margin_history(stock_id, trading_days=180)
         stock_margin_stats = compute_stock_margin_maintenance(
             margin_hist_df, official_price_df, current_price, margin_ratio_pct, maint_threshold_pct
         )
@@ -2175,79 +2340,152 @@ def render_margin_radar_tab(catalog: List[dict]) -> None:
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
     # -----------------------------------------------------------------------------
-    # Section 2 (Secondary): 3-Method Broker Branch Reference Cards
+    # Section 1B (High Accuracy): Pure-Margin FIFO Call Price Distribution Wall
     # -----------------------------------------------------------------------------
-    st.subheader("🏦 輔助參考：主力買超分點推估斷頭防線")
+    if stock_margin_stats and not stock_margin_stats["true_wall_df"].empty:
+        uw_lots = stock_margin_stats["underwater_lots"]
+        uw_pct = stock_margin_stats["underwater_pct"]
+        f_drop = stock_margin_stats["first_drop_pct"]
+        p_drop = stock_margin_stats["peak_drop_pct"]
 
-    if branch_error_msg or not methods_calc:
-        st.error(branch_error_msg or "目前查無真實分點資料，請稍後重試或改用本機網路執行 `streamlit run app.py`。")
-    else:
-        st.caption("提醒：分點買賣超包含現股與法人部位，僅供輔助觀察主力成本壓力帶；實際融資斷頭水位請以上方「個股真實融資維持率」為主。")
-        cols = st.columns(len(methods_calc))
-        for col, (label, (_, summary, rng_str)) in zip(cols, methods_calc.items()):
-            with col:
-                st.markdown(render_risk_card(label, rng_str, summary), unsafe_allow_html=True)
+        uw_border = "border-danger" if uw_pct >= 20 else ("border-warn" if uw_pct > 0 else "border-safe")
+        uw_tcls = "text-danger" if uw_pct >= 20 else ("text-warn" if uw_pct > 0 else "text-safe")
+        f_border = "border-danger" if f_drop >= 0 else ("border-warn" if f_drop > -8 else "border-safe")
+        f_tcls = "text-danger" if f_drop >= 0 else ("text-warn" if f_drop > -8 else "text-safe")
+        p_border = "border-danger" if p_drop >= 0 else ("border-warn" if p_drop > -8 else "border-safe")
+        p_tcls = "text-danger" if p_drop >= 0 else ("text-warn" if p_drop > -8 else "text-safe")
 
-        st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+        f_head = f"已破線 {f_drop:.1f}%" if f_drop >= 0 else f"再跌 {abs(f_drop):.1f}%"
+        p_head = f"已觸發（破線 {p_drop:.1f}%）" if p_drop >= 0 else f"再跌 {abs(p_drop):.1f}%"
 
-        st.subheader("📉 下跌斷頭水位圖與分點明細")
-        tabs = st.tabs(list(methods_calc.keys()))
-        for tab, (label, (calc_df, summary, rng_str)) in zip(tabs, methods_calc.items()):
-            with tab:
-                if calc_df.empty or not summary or summary["wall_df"].empty:
-                    st.info("此區間查無淨買超分點資料。")
-                    continue
+        st.subheader("🧱 純融資分批斷頭水位牆（FIFO × 官方每日成交均價 VWAP）")
+        st.caption(
+            f"完全排除現股、外資與投信雜訊：依近 {len(stock_margin_stats['history_df'])} 個交易日真實融資買賣與現償滾動推估剩餘融資分批成本，"
+            "對齊每日官方融資餘額。"
+        )
+        st.markdown(
+            f"""
+            <div class="official-grid">
+              <div class="official-card {uw_border}">
+                <div class="o-label"><span>目前已破 {maint_threshold_pct}% 融資比例</span><span>純融資推估</span></div>
+                <div class="o-val {uw_tcls}">{uw_pct:.1f}%</div>
+                <div class="o-sub">約 <strong>{uw_lots:,} 張</strong> 處於追繳線下方</div>
+              </div>
+              <div class="official-card {f_border}">
+                <div class="o-label"><span>① 首波高檔融資斷頭點</span><span>最高成本區</span></div>
+                <div class="o-val {f_tcls}">{f_head}</div>
+                <div class="o-sub">首波觸發價約 <strong>{stock_margin_stats['first_call_price']:,.1f} 元</strong></div>
+              </div>
+              <div class="official-card {p_border}">
+                <div class="o-label"><span>② 最大融資斷頭賣壓帶</span><span>主力籌碼集中區</span></div>
+                <div class="o-val {p_tcls}">{p_head}</div>
+                <div class="o-sub">壓力帶 <strong>{html.escape(stock_margin_stats['peak_label'])}</strong> · 約 <strong>{stock_margin_stats['peak_lots']:,} 張</strong></div>
+              </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-                wall_df = summary["wall_df"]
-                st.caption(f"{label}（{rng_str}）— 各價位斷頭賣壓張數（由高價往下排列）")
-                fig = px.bar(
-                    wall_df,
-                    x="潛在斷頭張數",
-                    y="價位區間",
-                    orientation="h",
-                    color="風險等級",
-                    text="潛在斷頭張數",
-                    color_discrete_map={
-                        "已觸發斷頭": "#f43f5e",
-                        "高危警戒": "#f59e0b",
-                        "安全緩衝": "#10b981",
-                    },
-                )
-                fig.update_traces(texttemplate="%{text:,} 張", textposition="outside", cliponaxis=False)
-                fig.update_layout(
-                    height=320,
-                    margin=dict(l=6, r=58, t=38, b=10),
-                    dragmode=False,
-                    legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
-                    xaxis=dict(fixedrange=True, title="潛在斷頭賣壓 (張)"),
-                    yaxis=dict(fixedrange=True, title=""),
-                )
-                st.plotly_chart(fig, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+        twall = stock_margin_stats["true_wall_df"]
+        fig_tw = px.bar(
+            twall,
+            x="剩餘融資張數",
+            y="價位區間",
+            orientation="h",
+            color="風險等級",
+            text="剩餘融資張數",
+            color_discrete_map={
+                "已破斷頭線": "#f43f5e",
+                "高危警戒": "#f59e0b",
+                "安全緩衝": "#10b981",
+            },
+        )
+        fig_tw.update_traces(texttemplate="%{text:,} 張", textposition="outside", cliponaxis=False)
+        fig_tw.update_layout(
+            height=320,
+            margin=dict(l=6, r=62, t=38, b=10),
+            dragmode=False,
+            legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
+            xaxis=dict(fixedrange=True, title="剩餘融資籌碼 (張)"),
+            yaxis=dict(fixedrange=True, title="", categoryorder="array", categoryarray=twall["價位區間"].tolist()),
+        )
+        st.plotly_chart(fig_tw, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
 
-                st.dataframe(calc_df, use_container_width=True, hide_index=True)
+    # -----------------------------------------------------------------------------
+    # Section 2 (Optional Collapsed Reference): Broker Branch Cost Reference
+    # -----------------------------------------------------------------------------
+    with st.expander("🏦 展開輔助參考：主力分點成本壓力帶（含現股與法人，非純融資）", expanded=False):
 
-        if len(methods_calc) > 1:
-            with st.expander("📋 展開：各分點三種基準斷頭價並排對照表", expanded=False):
-                merged_df: Optional[pd.DataFrame] = None
-                for label, (calc_df, _, _) in methods_calc.items():
-                    if calc_df.empty:
+        if branch_error_msg or not methods_calc:
+            st.error(branch_error_msg or "目前查無真實分點資料，請稍後重試或改用本機網路執行 `streamlit run app.py`。")
+        else:
+            st.caption("提醒：分點買賣超包含現股與法人部位，僅供輔助觀察主力成本壓力帶；實際融資斷頭水位請以上方「個股真實融資維持率」為主。")
+            cols = st.columns(len(methods_calc))
+            for col, (label, (_, summary, rng_str)) in zip(cols, methods_calc.items()):
+                with col:
+                    st.markdown(render_risk_card(label, rng_str, summary), unsafe_allow_html=True)
+
+            st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+
+            st.subheader("📉 下跌斷頭水位圖與分點明細")
+            tabs = st.tabs(list(methods_calc.keys()))
+            for tab, (label, (calc_df, summary, rng_str)) in zip(tabs, methods_calc.items()):
+                with tab:
+                    if calc_df.empty or not summary or summary["wall_df"].empty:
+                        st.info("此區間查無淨買超分點資料。")
                         continue
-                    sub = calc_df[["分點名稱", "淨買超(張)", "斷頭價位(元)", "距斷頭跌幅(%)"]].rename(
-                        columns={
-                            "淨買超(張)": f"{label}_買超(張)",
-                            "斷頭價位(元)": f"{label}_斷頭價",
-                            "距斷頭跌幅(%)": f"{label}_距斷頭%",
-                        }
-                    )
-                    merged_df = sub if merged_df is None else pd.merge(merged_df, sub, on="分點名稱", how="outer")
 
-                if merged_df is not None and not merged_df.empty:
-                    first_price_col = [c for c in merged_df.columns if c.endswith("_斷頭價")][0]
-                    merged_df = merged_df.sort_values(by=first_price_col, ascending=False).reset_index(drop=True)
-                    st.dataframe(merged_df, use_container_width=True, hide_index=True)
+                    wall_df = summary["wall_df"]
+                    st.caption(f"{label}（{rng_str}）— 各價位斷頭賣壓張數（由高價往下排列）")
+                    fig = px.bar(
+                        wall_df,
+                        x="潛在斷頭張數",
+                        y="價位區間",
+                        orientation="h",
+                        color="風險等級",
+                        text="潛在斷頭張數",
+                        color_discrete_map={
+                            "已觸發斷頭": "#f43f5e",
+                            "高危警戒": "#f59e0b",
+                            "安全緩衝": "#10b981",
+                        },
+                    )
+                    fig.update_traces(texttemplate="%{text:,} 張", textposition="outside", cliponaxis=False)
+                    fig.update_layout(
+                        height=320,
+                        margin=dict(l=6, r=58, t=38, b=10),
+                        dragmode=False,
+                        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="left", x=0, title=""),
+                        xaxis=dict(fixedrange=True, title="潛在斷頭賣壓 (張)"),
+                        yaxis=dict(fixedrange=True, title=""),
+                    )
+                    st.plotly_chart(fig, use_container_width=True, config=PLOTLY_MOBILE_CONFIG)
+
+                    st.dataframe(calc_df, use_container_width=True, hide_index=True)
+
+            if len(methods_calc) > 1:
+                with st.expander("📋 展開：各分點三種基準斷頭價並排對照表", expanded=False):
+                    merged_df: Optional[pd.DataFrame] = None
+                    for label, (calc_df, _, _) in methods_calc.items():
+                        if calc_df.empty:
+                            continue
+                        sub = calc_df[["分點名稱", "淨買超(張)", "斷頭價位(元)", "距斷頭跌幅(%)"]].rename(
+                            columns={
+                                "淨買超(張)": f"{label}_買超(張)",
+                                "斷頭價位(元)": f"{label}_斷頭價",
+                                "距斷頭跌幅(%)": f"{label}_距斷頭%",
+                            }
+                        )
+                        merged_df = sub if merged_df is None else pd.merge(merged_df, sub, on="分點名稱", how="outer")
+
+                    if merged_df is not None and not merged_df.empty:
+                        first_price_col = [c for c in merged_df.columns if c.endswith("_斷頭價")][0]
+                        merged_df = merged_df.sort_values(by=first_price_col, ascending=False).reset_index(drop=True)
+                        st.dataframe(merged_df, use_container_width=True, hide_index=True)
+
 
     if stock_margin_stats is not None:
-        with st.expander("📈 展開：個股近期融資維持率走勢（120 日滾動）", expanded=False):
+        with st.expander("📈 展開：個股近期融資維持率走勢（VWAP 180 日滾動）", expanded=False):
             hist_df = stock_margin_stats["history_df"]
             fig_m = px.line(
                 hist_df,
